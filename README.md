@@ -1,6 +1,9 @@
 #  API Gateway ⚡
+My proudest work so far!
+CI/CD INCLUDED, high performing, production ready API Gateway built with **FastAPI**, **httpx**, and **Redis**.
 
-A high-performance, production ready API Gateway built with **FastAPI**, **httpx**, and **Redis**.
+![CI](https://github.com/DimitriosDalaklidhs/api-gateway/actions/workflows/main.yml/badge.svg)
+![CD](https://github.com/DimitriosDalaklidhs/api-gateway/actions/workflows/cd.yml/badge.svg)
 
 ```
  Clients
@@ -86,9 +89,17 @@ gateway/
 
 ---
 
+## Prerequisites
+
+- **Docker & Docker Compose** : for running the full stack
+- **Python 3.11+** : for local development
+- **Redis 7+** : provided via Docker Compose, or run separately
+
+---
+
 ## Quick Start
 
-### Option A — Docker Compose (recommended)
+### Option A : Docker Compose (recommended)
 
 ```bash
 docker compose up --build
@@ -99,7 +110,7 @@ Services:
 - Mock service → http://localhost:8010
 - Redis → localhost:6379
 
-### Option B — Local dev
+### Option B : Local dev
 
 ```bash
 # 1. Start Redis
@@ -249,8 +260,11 @@ Every proxied response includes:
 
 ## Running Tests
 
+Tests use an in memory Redis mock, no external infrastructure required.
+
 ```bash
-pytest tests/ -v --asyncio-mode=auto
+cd gateway
+PYTHONPATH=. pytest tests/ -v --asyncio-mode=auto
 ```
 
 ```
@@ -263,6 +277,43 @@ Test coverage:
 - Proxy: 200 forward, timeout retry, 502 exhaustion
 - Auth: token create/decode, invalid token rejection
 - Integration: health, token endpoint, 404 for unknown routes
+
+---
+
+## CI/CD
+
+This project uses **GitHub Actions** for a full CI/CD pipeline.
+
+### CI : Continuous Integration
+
+Triggers on every push to `main` or `dev`, and on every pull request. Completes in under 25 seconds.
+
+1. Spins up a **Redis 7** service container
+2. Installs all dependencies
+3. Lints with **ruff**
+4. Runs all 18 tests with **pytest**
+
+Workflow: [`.github/workflows/main.yml`](.github/workflows/main.yml)
+
+### CD : Continuous Deployment
+
+Triggers automatically after CI passes on `main`. Deploys to AWS in about 1 minute.
+
+1. Builds the gateway Docker image → pushes to **AWS ECR** (tag: `:gateway`)
+2. Builds the mock service image → pushes to **AWS ECR** (tag: `:mock`)
+3. SSHs into EC2, pulls the new images, restarts the stack via `docker-compose`
+
+Workflow: [`.github/workflows/cd.yml`](.github/workflows/cd.yml)
+
+### Infrastructure
+
+| Component | Details |
+|---|---|
+| Compute | AWS EC2 t3.micro : Ubuntu 24.04 (`eu-north-1`) |
+| Container registry | AWS ECR : single repo, two tags (`:gateway`, `:mock`) |
+| Orchestration | `docker-compose` : Redis + Gateway + Mock service |
+| Secrets | GitHub Actions secrets : AWS keys, SSH key, ECR URI |
+| Cost protection | AWS Budget alert at $0.01 + CloudWatch alarm auto-stops instance on sustained high CPU |
 
 ---
 
@@ -305,7 +356,10 @@ CLOSED ──────────────────────► OPE
            └──────────────────────► OPEN
 ```
 
-State is stored in Redis so all gateway replicas share it, so there is no split-brain.
+State is stored in Redis so all gateway replicas share it, no split brain across replicas.
+
+---
+
 ## Author
 
 **Dimitrios Dalaklidis**  
