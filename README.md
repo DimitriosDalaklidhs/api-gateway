@@ -110,7 +110,7 @@ flowchart TB
     │   └── middleware.py      # Phase 2: LoggingMiddleware (ASGI)
     │
     └── tests/
-        └── test_gateway.py    # 18 unit + integration tests
+        └── test_gateway.py    # 21 unit + integration tests
 ```
 
 ## Prerequisites
@@ -188,6 +188,11 @@ rate_limiting:
   window_seconds: 60
   ban_duration_seconds: 300    # how long to block an IP after manual ban
 ```
+
+Limits and bans key on the TCP peer address, never on `X-Forwarded-For`. That
+header is set by the client, so trusting it would let anyone pick a fresh bucket
+per request. Behind a load balancer, set `FORWARDED_ALLOW_IPS` to its address and
+uvicorn resolves the real client from the header for that peer only.
 
 ### Circuit breaker
 
@@ -271,7 +276,7 @@ replica it has to be set on each one — see the Kubernetes section below.
 
 | Header | Description |
 |--------|-------------|
-| `X-Request-ID` | UUID per request; traceable end-to-end |
+| `X-Request-ID` | The client's own ID if it sent one, otherwise a new UUID; the same value is forwarded downstream and logged |
 | `X-RateLimit-Limit` | Effective limit for this route |
 | `X-RateLimit-Remaining` | Requests left in the current window |
 | `X-Response-Time-Ms` | Total gateway latency in milliseconds |
@@ -287,13 +292,15 @@ PYTHONPATH=. pytest tests/ -v --asyncio-mode=auto
 ```
 
 ```
-18 passed in 2.11s
+21 passed
 ```
 
 Coverage: rate limiter (allow, block, ban, reset), circuit breaker (all three
-transitions), proxy (200 forward, timeout retry, 502 exhaustion), auth (token
-create/decode, invalid token rejection), and integration tests for health, the
-token endpoint, and 404s on unknown routes.
+transitions), proxy (200 forward, timeout retry, 502 exhaustion, `X-Forwarded-For`
+replacement), auth (token create/decode, invalid token rejection), and
+integration tests for health, the token endpoint, 404s on unknown routes,
+rate limiting that ignores a spoofed `X-Forwarded-For`, and one request ID
+shared by the client, the logs and the downstream call.
 
 ## Kubernetes deployment
 
@@ -418,9 +425,9 @@ Triggers on every push to `main` or `dev`, and on every pull request. Completes
 in under 25 seconds.
 
 - Spins up a Redis 7 service container
-- Installs dependencies
+- Installs dependencies on Python 3.12.14, the same version the image ships
 - Lints with `ruff` (pinned; rule selection in `ruff.toml`)
-- Runs all 18 tests with `pytest`
+- Runs all 21 tests with `pytest`
 
 Note that CI currently covers the Python only. A broken Kubernetes manifest or
 Terraform configuration passes untouched.
