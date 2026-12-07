@@ -71,7 +71,7 @@ docker network create "$network" >/dev/null
 # Same arguments as k8s/10-redis.yaml. /data is the one writable path, a volume.
 docker run --detach --name smoke-redis --network "$network" --network-alias redis \
   "${pod[@]}" --user 999 --volume /data --env REDISCLI_AUTH="$password" \
-  redis:7-alpine redis-server --appendonly yes --loglevel warning \
+  redis:7.4.12-alpine redis-server --appendonly yes --loglevel warning \
   --requirepass "$password" --maxmemory 192mb --maxmemory-policy volatile-lru >/dev/null
 wait_until "Redis answering the probe command from k8s/10-redis.yaml" \
   docker exec smoke-redis redis-cli -e ping

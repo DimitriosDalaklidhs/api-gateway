@@ -1,10 +1,9 @@
-version: "3.9"
-
 services:
 
   # ── Redis ─────────────────────────────────────────────────────────────────
   redis:
-    image: redis:7-alpine
+    # The same exact version as k8s/10-redis.yaml and CI
+    image: redis:7.4.12-alpine
     restart: unless-stopped
     ports:
       # Loopback only. This Redis has no password, and a port published
@@ -61,10 +60,12 @@ services:
 
   # ── Redis Insight (optional GUI) ───────────────────────────────────────────
   redis-insight:
-    image: redislabs/redisinsight:latest
+    image: redislabs/redisinsight:3.10.2
     restart: unless-stopped
     ports:
-      - "8001:8001"
+      # Loopback only: it shows everything Redis holds. Redis Insight 2 and
+      # later listen on 5540; 8001 was version 1.
+      - "127.0.0.1:5540:5540"
     depends_on:
       - redis
     profiles:
