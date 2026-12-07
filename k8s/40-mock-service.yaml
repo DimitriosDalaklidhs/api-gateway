@@ -1,6 +1,8 @@
 # ── Mock downstream ──────────────────────────────────────────────────────────
 # Service name + port MUST stay `mock-service:8010` — that string is hardcoded
 # as a route target in config.yaml.
+# Part of the Kustomize build in the repository root (`kubectl apply -k .`),
+# which also turns the placeholder image name below into a real image.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -27,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mock-service
-          image: ghcr.io/dimitriosdalaklidhs/api-gateway:mock
+          image: mock-service       # set to a real image and tag in kustomization.yaml
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false

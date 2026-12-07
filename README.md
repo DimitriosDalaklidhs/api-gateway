@@ -60,20 +60,21 @@ flowchart LR
 │   ├── main.yml               # CI: ruff + pytest, then both images built and run as the pods run them
 │   ├── infra.yml              # Infra checks: manifests, Prometheus config and rules, Terraform
 │   ├── scan.yml               # Image scan: Trivy, on changes and every week
-│   └── cd.yml                 # CD: build both images, push to GHCR, optional deploy
+│   └── cd.yml                 # CD: build both images, scan them, push to GHCR, optional deploy
+├── .github/dependabot.yml     # Weekly pull request moving the pinned actions forward
 │
-├── k8s/                       # Kubernetes manifests, applied in numeric order
+├── kustomization.yaml         # Kustomize build of k8s/: ConfigMap from gateway/config.yaml, image tags
+├── k8s/                       # Kubernetes manifests (apply with `kubectl apply -k .`)
 │   ├── 00-namespace.yaml
 │   ├── 10-redis.yaml          # PVC + Deployment + Service
-│   ├── 20-gateway-config.yaml # ConfigMap (the Secret is created on the cluster, not stored here)
 │   ├── 30-gateway.yaml        # Deployment (2 replicas, scrape annotations) + Service
 │   ├── 40-mock-service.yaml   # Deployment + Service
 │   ├── 50-network-policy.yaml # Who may connect to what
-│   └── monitoring/            # Prometheus + alert rules, Grafana, dashboard, network policy
+│   └── monitoring/            # Prometheus + alert rules, Alertmanager, Grafana, dashboard, network policy
 │
 ├── scripts/
 │   ├── smoke-test.sh          # Runs the images under the pod constraints, in CI or locally
-│   ├── deploy.sh              # Rolls the cluster to one commit's images, with rollback
+│   ├── deploy.sh              # Puts one commit's manifests and images on the cluster, with rollback
 │   └── configmap_file.py      # Prints one file out of a ConfigMap manifest
 │
 ├── terraform/                 # Earlier AWS target, kept as reference
@@ -121,8 +122,11 @@ uvicorn main:app --port 8000 --reload --no-proxy-headers
 ### Any Kubernetes cluster
 
 The manifests pull the public images from GHCR, so they work on minikube, k3s or
-any other cluster without building anything locally. The one thing they do not
-contain is the Secret, which is created on the cluster first:
+any other cluster without building anything locally. They are a Kustomize
+build, which `kubectl` has built in: `kustomization.yaml` in the repository
+root generates the gateway's ConfigMap from `gateway/config.yaml` and sets the
+image tags. The one thing it does not contain is the Secret, which is created
+on the cluster first:
 
 ```bash
 kubectl apply -f k8s/00-namespace.yaml
@@ -130,10 +134,13 @@ kubectl create secret generic gateway-secret -n gateway \
   --from-literal=JWT_SECRET_KEY="$(openssl rand -hex 32)" \
   --from-literal=REDIS_PASSWORD="$(openssl rand -hex 24)"
 
-kubectl apply -f k8s/
+kubectl apply -k .            # from the repository root
 kubectl -n gateway get pods -w
 kubectl -n gateway port-forward svc/gateway 8000:8000
 ```
+
+`kubectl apply -f k8s/` no longer works on its own: the Deployments name their
+images by placeholders, and the ConfigMap exists only in the build.
 
 ## Deployment: Hetzner + k3s
 
@@ -147,7 +154,7 @@ kubectl -n gateway port-forward svc/gateway 8000:8000
 ### First deploy
 
 The three steps from "Any Kubernetes cluster": the namespace, the Secret, then
-`kubectl apply -f k8s/`. The Secret exists only on the cluster. Applying the
+`kubectl apply -k .`. The Secret exists only on the cluster. Applying the
 manifests again never touches it, so the keys stay what they were set to.
 
 ### Updating
@@ -160,21 +167,28 @@ To put a commit on the cluster, on the server:
 scripts/deploy.sh <sha>     # the first 7 characters of the commit
 ```
 
-It points both Deployments at that commit's images, waits for the new pods to
-pass their readiness probe, and rolls back whichever Deployment does not get
-there. Going back to an earlier version is the same command with the earlier SHA.
+It reads that commit's manifests from a clone of this repository on the server
+(`~/api-gateway`, or the path in `REPO`), after fetching `main` into it, and
+refuses a commit that is not on `main`. It pins both images to the commit's tags
+and applies everything with `kubectl apply -k`: manifests, ConfigMap and images
+go out together. Then it waits for the new pods to pass their readiness probe
+and rolls back whichever Deployment does not get there. Going back to an earlier
+version is the same command with the earlier SHA.
 
-Changes to the manifests themselves (ConfigMap, probes, policies) still go in
-with `kubectl apply -f k8s/`. That also puts the Deployments back on the moving
-tags, so run `deploy.sh` after it.
+Applying the build by hand (`kubectl apply -k .`) puts the Deployments back on
+the moving tags; `deploy.sh` puts them on a commit again.
 
 ### Automatic deploys (optional)
 
 The `deploy` job in `cd.yml` runs the same script over SSH after each publish.
 It stays off until it has been set up:
 
-1. Put the script on the server:
-   `sudo install -m 755 scripts/deploy.sh /usr/local/bin/deploy-gateway`
+1. Clone the repository on the server for the script to read the manifests
+   from, and install the script itself:
+   `git clone https://github.com/DimitriosDalaklidhs/api-gateway ~/api-gateway`
+   `sudo install -m 755 ~/api-gateway/scripts/deploy.sh /usr/local/bin/deploy-gateway`
+   The installed copy is what runs, so a change to `deploy.sh` in the repository
+   reaches the server only when someone installs it again.
 2. Make a key pair for GitHub and allow the public half to run that script and
    nothing else, with a line like this in `~/.ssh/authorized_keys` on the server:
 
@@ -184,15 +198,16 @@ It stays off until it has been set up:
 
    `restrict` turns off terminals and forwarding. `command=` replaces whatever
    the client asks to run and passes it to the script as `SSH_ORIGINAL_COMMAND`,
-   so a stolen key can roll the two Deployments to a published commit and do
+   so a stolen key can roll the cluster to a published commit on `main` and do
    nothing more. The script accepts 7 hex characters and nothing else.
 3. In the repository settings, add the secrets `DEPLOY_SSH_KEY` (the private
    half), `DEPLOY_TARGET` (`user@host`) and `DEPLOY_KNOWN_HOSTS` (the output of
    `ssh-keyscan -t ed25519 <host>`), and the variable `DEPLOY_ENABLED` = `true`.
 
 The script runs without a login shell, so `kubectl` has to work there. If it
-needs `KUBECONFIG`, set it in the same line:
-`command="KUBECONFIG=/home/<user>/.kube/config /usr/local/bin/deploy-gateway"`.
+needs `KUBECONFIG`, or the clone lives somewhere other than `~/api-gateway`,
+set them in the same line:
+`command="KUBECONFIG=/home/<user>/.kube/config REPO=/srv/api-gateway /usr/local/bin/deploy-gateway"`.
 
 ### Kubernetes design notes
 
@@ -206,18 +221,26 @@ needs `KUBECONFIG`, set it in the same line:
   pods that never call the API. The gateway logs to stdout only.
   `scripts/smoke-test.sh` starts the images under the same constraints with
   Docker, and CI runs it on every change.
-- **Network policies deny ingress by default.** Redis and the mock service
-  accept connections from gateway pods only, Prometheus from Grafana only, and
-  the gateway's port stays open to the cluster. k3s enforces them with its
-  built-in controller; a cluster whose network plugin does not implement
-  NetworkPolicy ignores them.
+- **Network policies deny by default, in and out.** Redis and the mock service
+  accept connections from gateway pods only, Prometheus from Grafana only,
+  Alertmanager from Prometheus only, and the gateway's port stays open to the
+  cluster. Going out, the gateway may reach DNS, Redis and the mock service and
+  nothing else, and Redis and the mock may reach nothing; a new downstream needs
+  its own rule. The monitoring namespace keeps outgoing traffic open, since
+  Prometheus needs the Kubernetes API and Alertmanager the internet. k3s enforces
+  the policies with its built-in controller; a cluster whose network plugin does
+  not implement NetworkPolicy ignores them.
 - **Redis has a password and a memory cap.** The cap sits below the container's
   memory limit, and only keys with an expiry can be evicted (cache entries and
   counters), so memory pressure cannot close an open breaker.
 - **Redis uses `strategy: Recreate`.** A ReadWriteOnce volume mounts on one node
   at a time, so a rolling update would wait forever for the old pod to release it.
-- **`subPath` mounts do not hot-reload.** Editing the ConfigMap needs a
-  `rollout restart` before the change takes effect.
+- **A config change rolls the pods by itself.** Kustomize builds the ConfigMap
+  from `gateway/config.yaml` and puts a hash of its contents in its name, and the
+  Deployment refers to that name. A new config is a new pod template, so the
+  pods roll; the `subPath` mount, which never sees ConfigMap updates, doesn't
+  have to. Old ConfigMaps stay behind, which lets `kubectl rollout undo` return
+  to the config the previous version ran with.
 - **There is no `depends_on`.** Gateway pods can start before Redis is ready;
   they report degraded until it answers, then recover. The system converges
   rather than sequences.
@@ -273,16 +296,23 @@ same shared state. Health probes and scrapes are left out of the HTTP metrics.
   scrapes each replica directly rather than through the Service, which would hit
   a random pod each time. Its RBAC is a Role that can only list pods in the
   `gateway` namespace. 15s scrapes, 3 days / 1 GB retention, `emptyDir` storage.
+- **Alertmanager** receives the alerts Prometheus fires, groups them, and sends
+  them to a Discord channel through a webhook. Silences live in `emptyDir`,
+  like Prometheus's history.
 - **Grafana** is provisioned entirely from code: the datasource and an
   *API Gateway* dashboard with request rate, 5xx rate, latency percentiles,
   breaker state per route, Redis status and traffic per replica.
 
-Neither is exposed publicly. Grafana is reached through an SSH tunnel:
+None of them is exposed publicly. Grafana is reached through an SSH tunnel:
 
 ```bash
 kubectl apply -f k8s/monitoring/00-namespace.yaml
 kubectl create secret generic grafana-admin -n monitoring \
   --from-literal=password="$(openssl rand -base64 18)"
+# Optional: where alerts go. A Discord channel's webhook URL
+# (Channel settings > Integrations > Webhooks)
+kubectl create secret generic alertmanager-discord -n monitoring \
+  --from-literal=webhook-url='https://discord.com/api/webhooks/...'
 kubectl apply -f k8s/monitoring/
 
 # On your PC: tunnel port 3000 to the server
@@ -311,15 +341,21 @@ Prometheus evaluates six rules, kept next to its config in
 | `GatewayRedisUnreachable` | A replica has been unable to reach Redis for 2 minutes, so it is failing open |
 
 They show on Prometheus's Alerts page
-(`kubectl -n monitoring port-forward svc/prometheus 9090:9090`). Nothing
-delivers them to anyone yet; see Known limitations.
+(`kubectl -n monitoring port-forward svc/prometheus 9090:9090`), and the
+firing ones go to Alertmanager, which sends them to Discord: grouped by alert,
+repeated every 4 hours while they keep firing, and once more when they
+resolve. While `GatewayDown` fires, the per-replica `GatewayReplicaDown`
+messages are held back. Without the `alertmanager-discord` Secret, Alertmanager
+still lists them (`kubectl -n monitoring port-forward svc/alertmanager 9093:9093`)
+and logs each message it could not send. Its config is checked by `amtool` on
+every change.
 
 ## Configuration
 
 Everything lives in `gateway/config.yaml`; environment variables override it.
-Under Kubernetes the ConfigMap in `k8s/20-gateway-config.yaml` replaces that
-file, so keep the two in step. The one intended difference is `logging.file`:
-the ConfigMap sets it to `null`, which logs to stdout only.
+Under Kubernetes the same file becomes the gateway's ConfigMap
+(`kustomization.yaml`), so there is one copy. `logging.file` is `null`, which
+logs to stdout only, in Compose and in the cluster alike.
 
 ```yaml
 routes:
@@ -436,8 +472,9 @@ spoofed `X-Forwarded-For`, request-ID propagation including on a 500,
 
 The images get their own test. `scripts/smoke-test.sh` builds both, starts
 Redis, the mock and the gateway with Docker under the constraints the pods have
-(UID, read-only filesystem, no capabilities, Redis password, the ConfigMap's
-config) and sends a request through all three.
+(UID, read-only filesystem, no capabilities, Redis password, and
+`gateway/config.yaml`, which is what the ConfigMap holds) and sends a request
+through all three.
 
 ## CI/CD
 
@@ -448,7 +485,8 @@ Dockerfiles with `hadolint`, builds both images and runs the smoke test above,
 so an image that does not build, or that only works as root, never reaches CD.
 
 **Infra checks** run on the same events but do not gate CD: `kubeconform` in
-strict mode over the manifests, `promtool` on the Prometheus config and alert
+strict mode over the rendered Kustomize build and the monitoring manifests,
+`promtool` on the Prometheus config and alert
 rules (taken out of their ConfigMap first), and `terraform fmt` and `validate`.
 
 **Image scan** runs Trivy against the gateway image on changes and every
@@ -460,21 +498,28 @@ packages that came with the Python base image, which is rebuilt only every few
 weeks. The Dockerfiles now install Debian's security updates at build time.
 
 **CD** runs after CI succeeds on a push to `main`, on the exact commit CI tested.
-It builds the gateway and mock images and pushes them to GHCR with a moving tag
-and a SHA tag, authenticated by the workflow's own `GITHUB_TOKEN`, so no registry
-secrets exist. Pull requests never publish. The `workflow_run` branch filter
+It builds the gateway and mock images, runs the same Trivy scan on both, and only
+if both pass pushes them to GHCR with a moving tag and a SHA tag. So a release
+does have a commit behind it, and a fixable HIGH or CRITICAL finding stops it
+before anything is published. The push is authenticated by the workflow's own
+`GITHUB_TOKEN`, so no registry secrets exist, and only the publish job is allowed
+to write packages. Pull requests never publish. The `workflow_run` branch filter
 alone would let one through: it matches the branch the CI run came from, so a
 fork's branch named `main` passes it. The job also checks the event and repository.
-A second job can then deploy the SHA tag; see "Automatic deploys".
+A second job can then deploy the commit; see "Automatic deploys".
 
 **Pinned versions.** The base image is pinned to `python:3.12.14-slim` and CI
 uses the same interpreter, so a rebuild can't change Python underneath the code.
 `ruff` is pinned with an explicit rule set in `ruff.toml`, after an unpinned
 release turned the build red with no code change. The packages the code
 imports are pinned in `requirements.txt`, and so is Starlette, which FastAPI
-would otherwise choose; what those pull in beyond that is not. Actions from
-outside GitHub are pinned to commit IDs: a tag on someone else's repository can
-be moved, and in March 2026 the tags of the scan action used here were. Porting
+would otherwise choose; what those pull in beyond that is not. Every action,
+GitHub's own included, is pinned to a commit ID: a tag can be moved, and in
+March 2026 the tags of the scan action used here were. Dependabot opens a weekly
+pull request that moves the IDs forward, to releases at least a week old. No checkout keeps git credentials
+behind, since no job pushes with git. `zizmor`, a workflow security linter,
+reports nothing; the one rule it is told to skip is `workflow_run` in CD,
+which the publish job's checks make safe. Porting
 to Kubernetes also caught a startup crash: the image passed
 `--log-config /dev/null`, and `logging.config.fileConfig` rejects an empty
 file. It now uses `--no-access-log`.
@@ -558,9 +603,11 @@ Infrastructure:
   network policy lets the whole cluster reach the gateway's port, admin paths
   included.
 - **Deploys are one command, not zero**, until the optional deploy job is set
-  up. That job changes images only: manifests are still applied by hand.
-- **Alerts are not delivered.** The rules are evaluated, but there is no
-  Alertmanager and nowhere to send to, so someone has to look.
+  up. The command, or the job, applies a commit's manifests and images together.
+- **Alerts reach Discord only once its webhook Secret exists.** Until then they
+  wait on Alertmanager's page for someone to look. Alertmanager itself is one
+  replica on the same node it watches: if the node goes down, so does the
+  alerting.
 - **Prometheus history is ephemeral** (`emptyDir`), a deliberate cost trade-off.
 - **No cluster in CI.** The manifests are checked against the API schemas and
   the images are run under the pod constraints, but nothing applies them to a
@@ -585,7 +632,9 @@ Gateway:
   two replicas reaching a transition at the same moment can both act and let an
   extra probe through. A Lua script per transition would close that gap.
 - **Timeouts are per attempt.** A downstream that hangs holds a GET for three
-  attempts of 30 seconds each plus the backoff between them.
+  attempts of 5 seconds each plus the backoff between them, about 16.5 seconds
+  (measured 91.5 seconds before the timeout came down from 30). A deadline for
+  the whole request would need a code change.
 - **No upstream connection pooling.** Each proxied request opens a new HTTP
   client, so every call pays for a fresh TCP handshake.
 - **The cache has one TTL.** It skips responses that are not meant for sharing, but it does not

@@ -19,18 +19,26 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false  # nothing here pushes
+
+      # What gets validated is what the cluster would receive: the rendered
+      # Kustomize build, with the generated ConfigMap and the real image names.
+      # kubectl comes with the runner and has Kustomize built in.
+      - name: Render the Kustomize build
+        run: kubectl kustomize . > rendered.yaml
 
       # -strict rejects fields the API does not define and duplicate keys, so a
       # misspelled field fails here, in review, not at `kubectl apply`.
       # Keep -kubernetes-version at or below the version the cluster runs.
       - name: Validate against the Kubernetes API schemas
         run: |
-          docker run --rm -v "$PWD/k8s:/k8s:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
-            -strict -summary -kubernetes-version 1.35.0 /k8s
+          docker run --rm -v "$PWD:/w:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
+            -strict -summary -kubernetes-version 1.35.0 /w/rendered.yaml /w/k8s/monitoring
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12.14"
 
@@ -47,6 +55,16 @@ jobs:
           docker run --rm --entrypoint /bin/promtool -v "$PWD/prometheus:/etc/prometheus:ro" \
             prom/prometheus:v3.14.0 check config /etc/prometheus/prometheus.yml
 
+      # The same for Alertmanager's routing and receivers, with amtool from the
+      # image the cluster runs
+      - name: Check the Alertmanager config
+        run: |
+          mkdir alertmanager
+          python scripts/configmap_file.py k8s/monitoring/15-alertmanager.yaml alertmanager-config alertmanager.yml \
+            > alertmanager/alertmanager.yml
+          docker run --rm --entrypoint /bin/amtool -v "$PWD/alertmanager:/etc/alertmanager:ro" \
+            prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
+
   terraform:
     name: Terraform
     runs-on: ubuntu-latest
@@ -56,7 +74,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false  # nothing here pushes
 
       # Pinned to a commit: a tag on someone else's repository can be moved
       - name: Set up Terraform

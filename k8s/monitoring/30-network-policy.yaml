@@ -1,7 +1,12 @@
 # ── Network policies for the monitoring namespace ───────────────────────────
-# Neither Prometheus nor Grafana has a reason to accept connections from the
-# rest of the cluster. Grafana is reached with `kubectl port-forward`, which a
-# NetworkPolicy does not block, so it needs no rule of its own.
+# None of Prometheus, Alertmanager and Grafana has a reason to accept
+# connections from the rest of the cluster. Grafana is reached with
+# `kubectl port-forward`, which a NetworkPolicy does not block, so it needs no
+# rule of its own.
+#
+# Outgoing traffic is left open here: Prometheus needs the Kubernetes API to
+# find the gateway pods, which a policy can only allow by the API server's
+# address, and Alertmanager needs the internet to reach Discord.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -32,3 +37,24 @@ spec:
       ports:
         - protocol: TCP
           port: 9090
+---
+# Prometheus sends firing alerts to Alertmanager; nothing else needs to
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alertmanager-allow-prometheus
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app: alertmanager
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 9093

@@ -1,4 +1,7 @@
 # ── API Gateway: Deployment (2 replicas) + Service ───────────────────────────
+# Part of the Kustomize build in the repository root: apply it with
+# `kubectl apply -k .`. On its own this file has a placeholder image name and
+# refers to a ConfigMap that only the build creates.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,8 +34,10 @@ spec:
           type: RuntimeDefault
       containers:
         - name: gateway
-          image: ghcr.io/dimitriosdalaklidhs/api-gateway:gateway
-          imagePullPolicy: Always   # mutable tag: pull the newest image on every rollout
+          image: gateway            # set to a real image and tag in kustomization.yaml
+          # A first install uses the moving tag, which only pulling every time
+          # keeps current. deploy.sh switches to a commit's tag, which never moves.
+          imagePullPolicy: Always
           ports:
             - name: http
               containerPort: 8000
@@ -53,15 +58,16 @@ spec:
                   key: REDIS_PASSWORD
           securityContext:
             allowPrivilegeEscalation: false
-            # Nothing is written inside the container: the ConfigMap turns the
+            # Nothing is written inside the container: config.yaml turns the
             # log file off and logs go to stdout
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           volumeMounts:
-            # subPath mounts a single file instead of clobbering /app.
-            # Trade-off: subPath mounts do NOT hot-reload on ConfigMap change.
-            # You must `kubectl rollout restart deploy/gateway` after editing it.
+            # subPath mounts a single file instead of clobbering /app. A subPath
+            # mount never sees a ConfigMap change, and doesn't need to: a new
+            # config.yaml gives the ConfigMap a new name (kustomization.yaml),
+            # which rolls the pods.
             - name: config
               mountPath: /app/config.yaml
               subPath: config.yaml

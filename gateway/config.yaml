@@ -28,7 +28,9 @@ retry:
   retry_on_status: [500, 502, 503, 504]
 
 proxy:
-  timeout_seconds: 30
+  # Per attempt. A GET gets up to 3 attempts plus 1.5 s of backoff, so an
+  # upstream that hangs holds a client for about 16.5 s. At 30 it was 91.5 s.
+  timeout_seconds: 5
   connect_timeout_seconds: 5
 
 routes:
@@ -68,7 +70,12 @@ jwt:
 
 logging:
   level: "INFO"
-  file: "logs/gateway.log"
+  # stdout only, everywhere: `docker compose logs` and `kubectl logs` read it,
+  # the node rotates it, and the container's filesystem can stay read-only.
+  # This file is also the cluster's ConfigMap (kustomization.yaml), so one
+  # setting serves both. Set a path here to also write a rotating log file;
+  # max_bytes and backup_count apply only then.
+  file: null
   max_bytes: 10485760
   backup_count: 5
 

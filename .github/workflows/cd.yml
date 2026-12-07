@@ -1,20 +1,25 @@
 name: CD
 
 on:
-  workflow_run:
+  # workflow_run runs with this repository's secrets even when CI ran on a
+  # pull request. The publish job below therefore acts only on pushes to this
+  # repository, and builds exactly the commit CI tested.
+  workflow_run:  # zizmor: ignore[dangerous-triggers]
     workflows: ["CI"]
     branches: ["main"]
     types:
       - completed
 
-permissions:
-  contents: read
-  packages: write        # lets GITHUB_TOKEN push to GHCR, no extra secrets needed
+# Nothing by default; each job asks for what it needs
+permissions: {}
 
 jobs:
   publish:
-    name: Build & Push to GHCR
+    name: Build, scan & push to GHCR
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write        # lets GITHUB_TOKEN push to GHCR, no extra secrets needed
     # The `branches` filter above matches the branch the CI run came from, so a
     # pull request from a fork's branch named "main" passes it too. Publish only
     # pushes to this repository, never pull request code.
@@ -22,15 +27,50 @@ jobs:
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
+    env:
+      # Written out because GHCR wants it lowercase and expressions can't
+      # lowercase. Also what kustomization.yaml and scripts/deploy.sh pull.
+      IMAGE: ghcr.io/dimitriosdalaklidhs/api-gateway
+      SHA: ${{ github.event.workflow_run.head_sha }}
 
     steps:
       - name: Checkout the commit CI tested
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false  # the push uses the login step's token, not git's
 
-      - name: Set lowercase image name
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Build both images
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:gateway" -t "$IMAGE:gateway-${SHA::7}" \
+            -f gateway/Dockerfile gateway/
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            -t "$IMAGE:mock" -t "$IMAGE:mock-${SHA::7}" \
+            -f gateway/Dockerfile.mock gateway/
+
+      # The scan from scan.yml, run on the exact images about to be published.
+      # A HIGH or CRITICAL finding that has a fix stops the release here, before
+      # anything is pushed. Pinned to a commit, like in scan.yml.
+      - name: Scan the gateway image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:gateway
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Scan the mock image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:mock
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
 
       # Pinned to a commit: this step is handed the token that can push images
       - name: Log in to GHCR
@@ -40,25 +80,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build & push gateway image
-        env:
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          docker build \
-            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
-            -t $IMAGE:gateway -t $IMAGE:gateway-${SHA::7} \
-            -f gateway/Dockerfile gateway/
-          docker push --all-tags $IMAGE
-
-      - name: Build & push mock-service image
-        env:
-          SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          docker build \
-            --label org.opencontainers.image.source=https://github.com/${{ github.repository }} \
-            -t $IMAGE:mock -t $IMAGE:mock-${SHA::7} \
-            -f gateway/Dockerfile.mock gateway/
-          docker push --all-tags $IMAGE
+      # Both images, all four tags, only once both builds and both scans passed
+      - name: Push both images
+        run: docker push --all-tags "$IMAGE"
 
   deploy:
     name: Deploy to the cluster
@@ -73,10 +97,10 @@ jobs:
     steps:
       # The key in DEPLOY_SSH_KEY is tied on the server to one command,
       # scripts/deploy.sh, and whatever is sent here reaches that script as its
-      # argument. The script moves both Deployments to this commit's SHA tags,
-      # waits for the new pods to become ready and rolls back if they don't,
-      # which fails this job.
-      - name: Roll the cluster to this commit's images
+      # argument. The script applies this commit's manifests with both images
+      # on this commit's SHA tags, waits for the new pods to become ready and
+      # rolls back any that don't, which fails this job.
+      - name: Roll the cluster to this commit
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
           TARGET: ${{ secrets.DEPLOY_TARGET }}           # user@host
