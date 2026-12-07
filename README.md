@@ -516,7 +516,7 @@ imports are pinned in `requirements.txt`, and so is Starlette, which FastAPI
 would otherwise choose; what those pull in beyond that is not. Every action,
 GitHub's own included, is pinned to a commit ID: a tag can be moved, and in
 March 2026 the tags of the scan action used here were. Dependabot opens a weekly
-pull request that moves the IDs forward. No checkout keeps git credentials
+pull request that moves the IDs forward, to releases at least a week old. No checkout keeps git credentials
 behind, since no job pushes with git. `zizmor`, a workflow security linter,
 reports nothing; the one rule it is told to skip is `workflow_run` in CD,
 which the publish job's checks make safe. Porting
