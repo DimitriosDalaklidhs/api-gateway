@@ -4,13 +4,14 @@
 #
 # Redis, the mock service and the gateway run with the constraints set in k8s/:
 # the pods' UIDs, a read-only root filesystem, no capabilities, no privilege
-# escalation, Redis with its password and memory cap, and the gateway with the
-# config.yaml from its ConfigMap. An image that needs root, or that writes to
-# its own filesystem, fails here instead of on the cluster.
+# escalation, Redis with its password and memory cap, and the gateway with
+# gateway/config.yaml, the file its ConfigMap is built from. An image that
+# needs root, or that writes to its own filesystem, fails here instead of on
+# the cluster.
 #
 # CI runs this on every change. It runs the same on a laptop:
 #   scripts/smoke-test.sh
-# Needs Docker, curl and Python with PyYAML (gateway/requirements.txt has it).
+# Needs Docker and curl.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -60,8 +61,6 @@ docker build -t mock:smoke -f gateway/Dockerfile.mock gateway/
 [[ "$(docker run --rm --entrypoint id gateway:smoke -u)" == 10001 ]] || fail "the gateway image does not default to UID 10001"
 [[ "$(docker run --rm --entrypoint id mock:smoke -u)" == 10001 ]] || fail "the mock image does not default to UID 10001"
 
-python3 scripts/configmap_file.py k8s/20-gateway-config.yaml gateway-config config.yaml > "$work/config.yaml"
-
 # What every container in k8s/ is held to
 pod=(--read-only --cap-drop ALL --security-opt no-new-privileges)
 
@@ -85,7 +84,7 @@ docker run --detach --name smoke-gateway --network "$network" --publish 127.0.0.
   "${pod[@]}" --user 10001:10001 \
   --env REDIS_HOST=redis --env REDIS_PORT=6379 --env REDIS_PASSWORD="$password" \
   --env JWT_SECRET_KEY=smoke-test-key-not-used-anywhere-else \
-  --volume "$work/config.yaml:/app/config.yaml:ro" gateway:smoke >/dev/null
+  --volume "$PWD/gateway/config.yaml:/app/config.yaml:ro" gateway:smoke >/dev/null
 
 wait_until "the gateway's liveness endpoint" curl --silent --fail "$url/admin/live"
 wait_until "the gateway reaching Redis with its password (/admin/health)" redis_is_ok

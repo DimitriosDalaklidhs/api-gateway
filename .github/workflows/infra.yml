@@ -21,13 +21,19 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # What gets validated is what the cluster would receive: the rendered
+      # Kustomize build, with the generated ConfigMap and the real image names.
+      # kubectl comes with the runner and has Kustomize built in.
+      - name: Render the Kustomize build
+        run: kubectl kustomize . > rendered.yaml
+
       # -strict rejects fields the API does not define and duplicate keys, so a
       # misspelled field fails here, in review, not at `kubectl apply`.
       # Keep -kubernetes-version at or below the version the cluster runs.
       - name: Validate against the Kubernetes API schemas
         run: |
-          docker run --rm -v "$PWD/k8s:/k8s:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
-            -strict -summary -kubernetes-version 1.35.0 /k8s
+          docker run --rm -v "$PWD:/w:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
+            -strict -summary -kubernetes-version 1.35.0 /w/rendered.yaml /w/k8s/monitoring
 
       - name: Set up Python
         uses: actions/setup-python@v7

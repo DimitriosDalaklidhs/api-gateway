@@ -62,10 +62,10 @@ flowchart LR
 │   ├── scan.yml               # Image scan: Trivy, on changes and every week
 │   └── cd.yml                 # CD: build both images, push to GHCR, optional deploy
 │
-├── k8s/                       # Kubernetes manifests, applied in numeric order
+├── kustomization.yaml         # Kustomize build of k8s/: ConfigMap from gateway/config.yaml, image tags
+├── k8s/                       # Kubernetes manifests (apply with `kubectl apply -k .`)
 │   ├── 00-namespace.yaml
 │   ├── 10-redis.yaml          # PVC + Deployment + Service
-│   ├── 20-gateway-config.yaml # ConfigMap (the Secret is created on the cluster, not stored here)
 │   ├── 30-gateway.yaml        # Deployment (2 replicas, scrape annotations) + Service
 │   ├── 40-mock-service.yaml   # Deployment + Service
 │   ├── 50-network-policy.yaml # Who may connect to what
@@ -73,7 +73,7 @@ flowchart LR
 │
 ├── scripts/
 │   ├── smoke-test.sh          # Runs the images under the pod constraints, in CI or locally
-│   ├── deploy.sh              # Rolls the cluster to one commit's images, with rollback
+│   ├── deploy.sh              # Puts one commit's manifests and images on the cluster, with rollback
 │   └── configmap_file.py      # Prints one file out of a ConfigMap manifest
 │
 ├── terraform/                 # Earlier AWS target, kept as reference
@@ -121,8 +121,11 @@ uvicorn main:app --port 8000 --reload --no-proxy-headers
 ### Any Kubernetes cluster
 
 The manifests pull the public images from GHCR, so they work on minikube, k3s or
-any other cluster without building anything locally. The one thing they do not
-contain is the Secret, which is created on the cluster first:
+any other cluster without building anything locally. They are a Kustomize
+build, which `kubectl` has built in: `kustomization.yaml` in the repository
+root generates the gateway's ConfigMap from `gateway/config.yaml` and sets the
+image tags. The one thing it does not contain is the Secret, which is created
+on the cluster first:
 
 ```bash
 kubectl apply -f k8s/00-namespace.yaml
@@ -130,10 +133,13 @@ kubectl create secret generic gateway-secret -n gateway \
   --from-literal=JWT_SECRET_KEY="$(openssl rand -hex 32)" \
   --from-literal=REDIS_PASSWORD="$(openssl rand -hex 24)"
 
-kubectl apply -f k8s/
+kubectl apply -k .            # from the repository root
 kubectl -n gateway get pods -w
 kubectl -n gateway port-forward svc/gateway 8000:8000
 ```
+
+`kubectl apply -f k8s/` no longer works on its own: the Deployments name their
+images by placeholders, and the ConfigMap exists only in the build.
 
 ## Deployment: Hetzner + k3s
 
@@ -147,7 +153,7 @@ kubectl -n gateway port-forward svc/gateway 8000:8000
 ### First deploy
 
 The three steps from "Any Kubernetes cluster": the namespace, the Secret, then
-`kubectl apply -f k8s/`. The Secret exists only on the cluster. Applying the
+`kubectl apply -k .`. The Secret exists only on the cluster. Applying the
 manifests again never touches it, so the keys stay what they were set to.
 
 ### Updating
@@ -160,21 +166,28 @@ To put a commit on the cluster, on the server:
 scripts/deploy.sh <sha>     # the first 7 characters of the commit
 ```
 
-It points both Deployments at that commit's images, waits for the new pods to
-pass their readiness probe, and rolls back whichever Deployment does not get
-there. Going back to an earlier version is the same command with the earlier SHA.
+It reads that commit's manifests from a clone of this repository on the server
+(`~/api-gateway`, or the path in `REPO`), after fetching `main` into it, and
+refuses a commit that is not on `main`. It pins both images to the commit's tags
+and applies everything with `kubectl apply -k`: manifests, ConfigMap and images
+go out together. Then it waits for the new pods to pass their readiness probe
+and rolls back whichever Deployment does not get there. Going back to an earlier
+version is the same command with the earlier SHA.
 
-Changes to the manifests themselves (ConfigMap, probes, policies) still go in
-with `kubectl apply -f k8s/`. That also puts the Deployments back on the moving
-tags, so run `deploy.sh` after it.
+Applying the build by hand (`kubectl apply -k .`) puts the Deployments back on
+the moving tags; `deploy.sh` puts them on a commit again.
 
 ### Automatic deploys (optional)
 
 The `deploy` job in `cd.yml` runs the same script over SSH after each publish.
 It stays off until it has been set up:
 
-1. Put the script on the server:
-   `sudo install -m 755 scripts/deploy.sh /usr/local/bin/deploy-gateway`
+1. Clone the repository on the server for the script to read the manifests
+   from, and install the script itself:
+   `git clone https://github.com/DimitriosDalaklidhs/api-gateway ~/api-gateway`
+   `sudo install -m 755 ~/api-gateway/scripts/deploy.sh /usr/local/bin/deploy-gateway`
+   The installed copy is what runs, so a change to `deploy.sh` in the repository
+   reaches the server only when someone installs it again.
 2. Make a key pair for GitHub and allow the public half to run that script and
    nothing else, with a line like this in `~/.ssh/authorized_keys` on the server:
 
@@ -184,15 +197,16 @@ It stays off until it has been set up:
 
    `restrict` turns off terminals and forwarding. `command=` replaces whatever
    the client asks to run and passes it to the script as `SSH_ORIGINAL_COMMAND`,
-   so a stolen key can roll the two Deployments to a published commit and do
+   so a stolen key can roll the cluster to a published commit on `main` and do
    nothing more. The script accepts 7 hex characters and nothing else.
 3. In the repository settings, add the secrets `DEPLOY_SSH_KEY` (the private
    half), `DEPLOY_TARGET` (`user@host`) and `DEPLOY_KNOWN_HOSTS` (the output of
    `ssh-keyscan -t ed25519 <host>`), and the variable `DEPLOY_ENABLED` = `true`.
 
 The script runs without a login shell, so `kubectl` has to work there. If it
-needs `KUBECONFIG`, set it in the same line:
-`command="KUBECONFIG=/home/<user>/.kube/config /usr/local/bin/deploy-gateway"`.
+needs `KUBECONFIG`, or the clone lives somewhere other than `~/api-gateway`,
+set them in the same line:
+`command="KUBECONFIG=/home/<user>/.kube/config REPO=/srv/api-gateway /usr/local/bin/deploy-gateway"`.
 
 ### Kubernetes design notes
 
@@ -216,8 +230,12 @@ needs `KUBECONFIG`, set it in the same line:
   counters), so memory pressure cannot close an open breaker.
 - **Redis uses `strategy: Recreate`.** A ReadWriteOnce volume mounts on one node
   at a time, so a rolling update would wait forever for the old pod to release it.
-- **`subPath` mounts do not hot-reload.** Editing the ConfigMap needs a
-  `rollout restart` before the change takes effect.
+- **A config change rolls the pods by itself.** Kustomize builds the ConfigMap
+  from `gateway/config.yaml` and puts a hash of its contents in its name, and the
+  Deployment refers to that name. A new config is a new pod template, so the
+  pods roll; the `subPath` mount, which never sees ConfigMap updates, doesn't
+  have to. Old ConfigMaps stay behind, which lets `kubectl rollout undo` return
+  to the config the previous version ran with.
 - **There is no `depends_on`.** Gateway pods can start before Redis is ready;
   they report degraded until it answers, then recover. The system converges
   rather than sequences.
@@ -317,9 +335,9 @@ delivers them to anyone yet; see Known limitations.
 ## Configuration
 
 Everything lives in `gateway/config.yaml`; environment variables override it.
-Under Kubernetes the ConfigMap in `k8s/20-gateway-config.yaml` replaces that
-file, so keep the two in step. The one intended difference is `logging.file`:
-the ConfigMap sets it to `null`, which logs to stdout only.
+Under Kubernetes the same file becomes the gateway's ConfigMap
+(`kustomization.yaml`), so there is one copy. `logging.file` is `null`, which
+logs to stdout only, in Compose and in the cluster alike.
 
 ```yaml
 routes:
@@ -436,8 +454,9 @@ spoofed `X-Forwarded-For`, request-ID propagation including on a 500,
 
 The images get their own test. `scripts/smoke-test.sh` builds both, starts
 Redis, the mock and the gateway with Docker under the constraints the pods have
-(UID, read-only filesystem, no capabilities, Redis password, the ConfigMap's
-config) and sends a request through all three.
+(UID, read-only filesystem, no capabilities, Redis password, and
+`gateway/config.yaml`, which is what the ConfigMap holds) and sends a request
+through all three.
 
 ## CI/CD
 
@@ -448,7 +467,8 @@ Dockerfiles with `hadolint`, builds both images and runs the smoke test above,
 so an image that does not build, or that only works as root, never reaches CD.
 
 **Infra checks** run on the same events but do not gate CD: `kubeconform` in
-strict mode over the manifests, `promtool` on the Prometheus config and alert
+strict mode over the rendered Kustomize build and the monitoring manifests,
+`promtool` on the Prometheus config and alert
 rules (taken out of their ConfigMap first), and `terraform fmt` and `validate`.
 
 **Image scan** runs Trivy against the gateway image on changes and every
@@ -558,7 +578,7 @@ Infrastructure:
   network policy lets the whole cluster reach the gateway's port, admin paths
   included.
 - **Deploys are one command, not zero**, until the optional deploy job is set
-  up. That job changes images only: manifests are still applied by hand.
+  up. The command, or the job, applies a commit's manifests and images together.
 - **Alerts are not delivered.** The rules are evaluated, but there is no
   Alertmanager and nowhere to send to, so someone has to look.
 - **Prometheus history is ephemeral** (`emptyDir`), a deliberate cost trade-off.

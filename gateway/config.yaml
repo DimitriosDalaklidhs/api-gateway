@@ -70,7 +70,12 @@ jwt:
 
 logging:
   level: "INFO"
-  file: "logs/gateway.log"
+  # stdout only, everywhere: `docker compose logs` and `kubectl logs` read it,
+  # the node rotates it, and the container's filesystem can stay read-only.
+  # This file is also the cluster's ConfigMap (kustomization.yaml), so one
+  # setting serves both. Set a path here to also write a rotating log file;
+  # max_bytes and backup_count apply only then.
+  file: null
   max_bytes: 10485760
   backup_count: 5
 
