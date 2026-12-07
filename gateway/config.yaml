@@ -28,7 +28,9 @@ retry:
   retry_on_status: [500, 502, 503, 504]
 
 proxy:
-  timeout_seconds: 30
+  # Per attempt. A GET gets up to 3 attempts plus 1.5 s of backoff, so an
+  # upstream that hangs holds a client for about 16.5 s. At 30 it was 91.5 s.
+  timeout_seconds: 5
   connect_timeout_seconds: 5
 
 routes:
