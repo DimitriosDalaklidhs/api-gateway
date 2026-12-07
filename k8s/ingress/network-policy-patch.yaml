@@ -1,0 +1,27 @@
+# Replaces the main build's rule for the gateway, which lets any pod in the
+# cluster connect. With a public entrance, connections come from Traefik
+# (k3s runs it in kube-system) and from Prometheus's scrapes, and nothing else.
+# kubectl port-forward is never blocked by a NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-allow-http
+  namespace: gateway
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 8000

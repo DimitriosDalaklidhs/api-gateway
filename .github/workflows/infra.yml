@@ -1,8 +1,9 @@
 name: Infra checks
 
 # Validates what CI's tests never load: the Kubernetes manifests, the
-# Prometheus config inside them, and the Terraform. Separate from CI because a
-# mistake here does not make an image unfit to publish.
+# Prometheus and Alertmanager configs inside them, the whole build on a
+# throwaway cluster, and the Terraform. Separate from CI because a mistake
+# here does not make an image unfit to publish.
 on:
   push:
     branches: ["main", "dev"]
@@ -25,17 +26,30 @@ jobs:
 
       # What gets validated is what the cluster would receive: the rendered
       # Kustomize build, with the generated ConfigMap and the real image names.
-      # kubectl comes with the runner and has Kustomize built in.
-      - name: Render the Kustomize build
-        run: kubectl kustomize . > rendered.yaml
+      # It is rendered both ways, without the public entrance (k8s/ingress/)
+      # and with it, whichever kustomization.yaml has on. kubectl and yq come
+      # with the runner, and kubectl has Kustomize built in.
+      - name: Render the Kustomize build, with and without the public entrance
+        run: |
+          yq -i 'del(.components)' kustomization.yaml
+          kubectl kustomize . > rendered.yaml
+          yq -i '.components = ["k8s/ingress"]' kustomization.yaml
+          kubectl kustomize . > rendered-public.yaml
+          git checkout kustomization.yaml
 
       # -strict rejects fields the API does not define and duplicate keys, so a
       # misspelled field fails here, in review, not at `kubectl apply`.
       # Keep -kubernetes-version at or below the version the cluster runs.
+      # Traefik's, cert-manager's and k3s's own kinds are checked against the
+      # schemas in the CRDs catalog, at a fixed commit.
       - name: Validate against the Kubernetes API schemas
+        env:
+          CRD_SCHEMAS: https://raw.githubusercontent.com/datreeio/CRDs-catalog/b47880ea17febcd167ee477066b2dee882a5c37a/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
         run: |
           docker run --rm -v "$PWD:/w:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
-            -strict -summary -kubernetes-version 1.35.0 /w/rendered.yaml /w/k8s/monitoring
+            -strict -summary -kubernetes-version 1.35.0 \
+            -schema-location default -schema-location "$CRD_SCHEMAS" \
+            /w/rendered.yaml /w/rendered-public.yaml /w/k8s/ingress/cluster-setup.yaml /w/k8s/monitoring
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -64,6 +78,33 @@ jobs:
             > alertmanager/alertmanager.yml
           docker run --rm --entrypoint /bin/amtool -v "$PWD/alertmanager:/etc/alertmanager:ro" \
             prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
+
+  # The build on a real, throwaway k3s cluster, with the images built from
+  # this commit: the pods start under their constraints, the network policies
+  # block what they should, the public entrance routes, limits and rewrites
+  # requests, and Prometheus scrapes the gateway. k3d runs k3s inside Docker.
+  cluster:
+    name: Throwaway cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false  # nothing here pushes
+
+      # The binary from the release, checked against the checksum the release
+      # publishes, instead of the install script piped into bash
+      - name: Install k3d
+        run: |
+          curl -fsSLo k3d https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
+          echo "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  k3d" | sha256sum -c -
+          sudo install k3d /usr/local/bin/k3d
+          rm k3d
+
+      - name: Deploy to a throwaway k3s cluster and check it
+        run: scripts/cluster-test.sh
 
   terraform:
     name: Terraform

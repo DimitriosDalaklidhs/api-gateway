@@ -58,7 +58,7 @@ flowchart LR
 .
 ├── .github/workflows/
 │   ├── main.yml               # CI: ruff + pytest, then both images built and run as the pods run them
-│   ├── infra.yml              # Infra checks: manifests, Prometheus config and rules, Terraform
+│   ├── infra.yml              # Infra checks: manifests, Prometheus and Alertmanager configs, a throwaway cluster, Terraform
 │   ├── scan.yml               # Image scan: Trivy, on changes and every week
 │   └── cd.yml                 # CD: build both images, scan them, push to GHCR, optional deploy
 ├── .github/dependabot.yml     # Weekly pull request moving the pinned actions forward
@@ -70,10 +70,12 @@ flowchart LR
 │   ├── 30-gateway.yaml        # Deployment (2 replicas, scrape annotations) + Service
 │   ├── 40-mock-service.yaml   # Deployment + Service
 │   ├── 50-network-policy.yaml # Who may connect to what
+│   ├── ingress/               # Optional public entrance: Traefik, HTTPS, body limit (a Kustomize component)
 │   └── monitoring/            # Prometheus + alert rules, Alertmanager, Grafana, dashboard, network policy
 │
 ├── scripts/
 │   ├── smoke-test.sh          # Runs the images under the pod constraints, in CI or locally
+│   ├── cluster-test.sh        # Deploys to a throwaway k3s cluster and checks it, in CI or locally
 │   ├── deploy.sh              # Puts one commit's manifests and images on the cluster, with rollback
 │   └── configmap_file.py      # Prints one file out of a ConfigMap manifest
 │
@@ -209,6 +211,43 @@ needs `KUBECONFIG`, or the clone lives somewhere other than `~/api-gateway`,
 set them in the same line:
 `command="KUBECONFIG=/home/<user>/.kube/config REPO=/srv/api-gateway /usr/local/bin/deploy-gateway"`.
 
+### Public entrance (optional)
+
+Off by default: the gateway is reached with `kubectl port-forward`, and
+nothing of it listens publicly. `k8s/ingress/` puts k3s's Traefik in front of
+it:
+
+- **An allowlist of paths.** Only `/users`, `/orders`, `/mock/users` and
+  `/mock/orders` are routed. `/admin`, `/metrics`, `/auth/token` (which signs a
+  token for anyone), `/public` (nothing serves it in the cluster) and the mock's
+  test helpers under `/mock/mock` get Traefik's 404.
+- **HTTPS only**, with a Let's Encrypt certificate that cert-manager requests
+  and renews.
+- **Bodies over 10 MiB get 413 from Traefik.** The gateway reads a whole body
+  into memory before forwarding it; one 200 MB POST took it from 76 MB to 468 MB.
+- **Limits and bans stay per client.** Behind Traefik, every connection comes
+  from Traefik's pod. The gateway now takes the client's address from
+  `X-Forwarded-For` on connections from the pod network. That is safe because
+  only Traefik and Prometheus may connect to it, and Traefik deletes any
+  `X-Forwarded-For` the client sent before adding the address it saw.
+
+To turn it on:
+
+```bash
+# Once per cluster: cert-manager, then the certificate issuer and the Traefik
+# setting that keeps client addresses
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+kubectl -n cert-manager rollout status deploy/cert-manager-webhook
+kubectl apply -f k8s/ingress/cluster-setup.yaml
+```
+
+Then point a DNS record for a domain at the server, write the domain in place
+of `api.example.com` in `k8s/ingress/ingress.yaml`, uncomment the two
+`components` lines at the end of `kustomization.yaml`, and deploy as usual. The
+component is part of the build from then on, so every deploy keeps it. Each
+request's log line has a `client_ip`; on your own requests it should be your
+address, not one starting with `10.42.`
+
 ### Kubernetes design notes
 
 - **Liveness and readiness are different endpoints.** `/admin/live` touches
@@ -224,9 +263,9 @@ set them in the same line:
 - **Network policies deny by default, in and out.** Redis and the mock service
   accept connections from gateway pods only, Prometheus from Grafana only,
   Alertmanager from Prometheus only, and the gateway's port stays open to the
-  cluster. Going out, the gateway may reach DNS, Redis and the mock service and
-  nothing else, and Redis and the mock may reach nothing; a new downstream needs
-  its own rule. The monitoring namespace keeps outgoing traffic open, since
+  cluster, or to Traefik and Prometheus only with the public entrance. Going
+  out, the gateway may reach DNS, Redis and the mock service and nothing else,
+  and Redis and the mock may reach nothing; a new downstream needs its own rule. The monitoring namespace keeps outgoing traffic open, since
   Prometheus needs the Kubernetes API and Alertmanager the internet. k3s enforces
   the policies with its built-in controller; a cluster whose network plugin does
   not implement NetworkPolicy ignores them.
@@ -241,6 +280,12 @@ set them in the same line:
   pods roll; the `subPath` mount, which never sees ConfigMap updates, doesn't
   have to. Old ConfigMaps stay behind, which lets `kubectl rollout undo` return
   to the config the previous version ran with.
+- **Pods keep serving for 10 s after they are told to stop.** Traefik and
+  kube-proxy hear that a pod is going away a moment after the pod does, and
+  keep sending it requests until then. Without the wait, uvicorn closed its
+  port first, and every rolling update failed a few requests with 502. The
+  cluster test caught it, and now restarts the gateway under traffic and fails
+  on any error.
 - **There is no `depends_on`.** Gateway pods can start before Redis is ready;
   they report degraded until it answers, then recover. The system converges
   rather than sequences.
@@ -392,9 +437,10 @@ Two things that break routes silently:
 Rate limits key on the TCP peer address, never on `X-Forwarded-For`, which the
 client controls. By default uvicorn trusts that header from 127.0.0.1, which is
 where `kubectl port-forward` traffic comes from, so the image runs it with
-`--no-proxy-headers`. Behind a load balancer, replace that flag with
-`--forwarded-allow-ips=<load balancer address>` so uvicorn trusts the header from
-that peer only.
+`--no-proxy-headers`. The public entrance swaps that flag for
+`--proxy-headers --forwarded-allow-ips=10.42.0.0/16`, k3s's pod network, and
+lets only Traefik and Prometheus connect, so Traefik's header is the one
+believed.
 
 ## API reference
 
@@ -476,6 +522,28 @@ Redis, the mock and the gateway with Docker under the constraints the pods have
 `gateway/config.yaml`, which is what the ConfigMap holds) and sends a request
 through all three.
 
+The whole build gets one too. `scripts/cluster-test.sh` builds both images,
+starts a throwaway k3s cluster with k3d (k3s inside Docker), deploys the build
+and the monitoring stack, and checks what only a real cluster can show:
+
+- The pods start under their constraints, and the gateway reaches Redis and
+  the mock.
+- Network policies: from another namespace, Redis and the mock are blocked;
+  from a gateway pod, the internet is blocked. A pod with no policy reaches the
+  internet, so a block is the policy's doing.
+- The public entrance, switched on: the listed paths are routed and the rest
+  get 404, an 11 MiB body gets 413, the gateway records neither a forged
+  `X-Forwarded-For` nor Traefik's own address, and other namespaces can no
+  longer reach the gateway.
+- A rolling restart of the gateway under traffic: every request through Traefik
+  succeeds while the pods are replaced.
+- Prometheus scrapes both gateway replicas through the narrowed policy, and
+  reaches Alertmanager.
+
+It writes its own kubeconfig, so it can never act on another cluster, and it
+deletes the cluster at the end. It needs Docker, k3d, kubectl, curl, jq, yq and
+openssl.
+
 ## CI/CD
 
 **CI** runs on every push to `main` or `dev` and on pull requests, in two jobs.
@@ -485,9 +553,12 @@ Dockerfiles with `hadolint`, builds both images and runs the smoke test above,
 so an image that does not build, or that only works as root, never reaches CD.
 
 **Infra checks** run on the same events but do not gate CD: `kubeconform` in
-strict mode over the rendered Kustomize build and the monitoring manifests,
-`promtool` on the Prometheus config and alert
-rules (taken out of their ConfigMap first), and `terraform fmt` and `validate`.
+strict mode over the rendered Kustomize build, both without and with the public
+entrance, and over the cluster setup file and the monitoring manifests, with
+Traefik's, cert-manager's and k3s's own kinds checked against schemas from the
+CRDs catalog; `promtool` on the Prometheus config and alert rules and `amtool`
+on the Alertmanager config, each taken out of its ConfigMap first; the cluster
+test above, in a job of its own; and `terraform fmt` and `validate`.
 
 **Image scan** runs Trivy against the gateway image on changes and every
 Monday, and fails on HIGH or CRITICAL findings that have a fix. It is on a
@@ -598,10 +669,12 @@ Infrastructure:
 - **Single node.** No control-plane HA and no replicated storage; losing the VPS
   takes everything down. A multi-node setup would add etcd quorum, MetalLB and
   Longhorn.
-- **Not exposed publicly yet.** No Ingress or TLS. `/admin/*` and `/metrics`
-  have no auth, which is only acceptable while the Service stays internal. The
-  network policy lets the whole cluster reach the gateway's port, admin paths
-  included.
+- **The public entrance has not run on the real server.** The cluster test
+  runs it on k3d, but the certificate and the client's real address need a
+  domain and the server's own network. Either way `/admin/*` and `/metrics`
+  have no auth, which is only acceptable while nothing routes them: any pod in
+  the cluster can reach them, or Traefik and Prometheus only with the entrance
+  on. Every pod allowed in is also trusted to set `X-Forwarded-For`.
 - **Deploys are one command, not zero**, until the optional deploy job is set
   up. The command, or the job, applies a commit's manifests and images together.
 - **Alerts reach Discord only once its webhook Secret exists.** Until then they
@@ -609,9 +682,9 @@ Infrastructure:
   replica on the same node it watches: if the node goes down, so does the
   alerting.
 - **Prometheus history is ephemeral** (`emptyDir`), a deliberate cost trade-off.
-- **No cluster in CI.** The manifests are checked against the API schemas and
-  the images are run under the pod constraints, but nothing applies them to a
-  real cluster before the real one.
+- **The cluster test is not the server, and it does not gate CD.** It runs k3s
+  v1.35.11 in Docker on a CI runner, whatever version the server runs. Like the
+  other infra checks, a failure does not stop a release.
 
 Gateway:
 
@@ -636,7 +709,12 @@ Gateway:
   (measured 91.5 seconds before the timeout came down from 30). A deadline for
   the whole request would need a code change.
 - **No upstream connection pooling.** Each proxied request opens a new HTTP
-  client, so every call pays for a fresh TCP handshake.
+  client, so every call pays for a fresh TCP handshake and for building the
+  client, about 12 ms of CPU, mostly its TLS settings. One run on one machine
+  left 2,247 sockets in TIME_WAIT after about 2,300 requests. A prototype with
+  one shared client went from 54 to 186 requests per second one at a time
+  (median 17.3 to 5.1 ms), and from 59 to 219 with 50 at once (median 837 to
+  173 ms). It is a code change, so it waits.
 - **The cache has one TTL.** It skips responses that are not meant for sharing, but it does not
   read `max-age` or `Vary`: everything it stores lives `default_ttl_seconds`,
   under a key that ignores request headers other than the two credentials.

@@ -23,8 +23,8 @@ spec:
     - Ingress
 ---
 # The gateway is the front door: its HTTP port is open to the whole cluster.
-# That covers the Prometheus scrape from the monitoring namespace and, once
-# there is one, the ingress controller.
+# That covers the Prometheus scrape from the monitoring namespace. The public
+# entrance (k8s/ingress/) narrows this to Traefik and Prometheus.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

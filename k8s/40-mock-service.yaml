@@ -51,6 +51,13 @@ spec:
               port: http
             initialDelaySeconds: 20
             periodSeconds: 10
+          # As in the gateway: keep serving until kube-proxy, which routes the
+          # gateway's calls, has stopped sending them here. The gateway retries
+          # a GET that fails, but never a POST.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           resources:
             requests:
               cpu: 50m
