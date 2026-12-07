@@ -701,7 +701,12 @@ Gateway:
   (measured 91.5 seconds before the timeout came down from 30). A deadline for
   the whole request would need a code change.
 - **No upstream connection pooling.** Each proxied request opens a new HTTP
-  client, so every call pays for a fresh TCP handshake.
+  client, so every call pays for a fresh TCP handshake and for building the
+  client, about 12 ms of CPU, mostly its TLS settings. One run on one machine
+  left 2,247 sockets in TIME_WAIT after about 2,300 requests. A prototype with
+  one shared client went from 54 to 186 requests per second one at a time
+  (median 17.3 to 5.1 ms), and from 59 to 219 with 50 at once (median 837 to
+  173 ms). It is a code change, so it waits.
 - **The cache has one TTL.** It skips responses that are not meant for sharing, but it does not
   read `max-age` or `Vary`: everything it stores lives `default_ttl_seconds`,
   under a key that ignores request headers other than the two credentials.
