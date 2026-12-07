@@ -1,0 +1,33 @@
+# Behind Traefik, every connection to the gateway comes from Traefik's pod, so
+# rate limits and bans would treat all clients as one. With this, uvicorn
+# takes the client's address from X-Forwarded-For, but only on connections
+# from the pod network (10.42.0.0/16, k3s's default; change it if your cluster
+# uses another range).
+#
+# Why that is safe: only Traefik and Prometheus may connect at all
+# (network-policy-patch.yaml), and Traefik deletes any X-Forwarded-For the
+# client sent before adding the address it saw. kubectl port-forward arrives
+# from 127.0.0.1, which is no longer trusted.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: gateway
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway
+          # The image's command (gateway/Dockerfile) with --no-proxy-headers
+          # swapped for the two options at the end
+          command:
+            - uvicorn
+            - main:app
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --no-access-log
+            - --proxy-headers
+            - --forwarded-allow-ips
+            - 10.42.0.0/16

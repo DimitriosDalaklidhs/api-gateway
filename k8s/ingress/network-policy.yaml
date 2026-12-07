@@ -1,0 +1,26 @@
+# To issue the certificate, cert-manager starts a short-lived pod in this
+# namespace that serves a token on port 8089, and Let's Encrypt fetches it
+# through Traefik on port 80. The namespace's default deny would block Traefik
+# from that pod, and the certificate would never be issued.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: acme-solver-allow-traefik
+  namespace: gateway
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
