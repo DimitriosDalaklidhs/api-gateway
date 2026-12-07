@@ -280,6 +280,12 @@ address, not one starting with `10.42.`
   pods roll; the `subPath` mount, which never sees ConfigMap updates, doesn't
   have to. Old ConfigMaps stay behind, which lets `kubectl rollout undo` return
   to the config the previous version ran with.
+- **Pods keep serving for 10 s after they are told to stop.** Traefik and
+  kube-proxy hear that a pod is going away a moment after the pod does, and
+  keep sending it requests until then. Without the wait, uvicorn closed its
+  port first, and every rolling update failed a few requests with 502. The
+  cluster test caught it, and now restarts the gateway under traffic and fails
+  on any error.
 - **There is no `depends_on`.** Gateway pods can start before Redis is ready;
   they report degraded until it answers, then recover. The system converges
   rather than sequences.
@@ -529,6 +535,8 @@ and the monitoring stack, and checks what only a real cluster can show:
   get 404, an 11 MiB body gets 413, the gateway records neither a forged
   `X-Forwarded-For` nor Traefik's own address, and other namespaces can no
   longer reach the gateway.
+- A rolling restart of the gateway under traffic: every request through Traefik
+  succeeds while the pods are replaced.
 - Prometheus scrapes both gateway replicas through the narrowed policy, and
   reaches Alertmanager.
 

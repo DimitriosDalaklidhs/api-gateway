@@ -93,6 +93,17 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
+          # A pod told to stop keeps serving for 10 s before uvicorn shuts down.
+          # Traefik and kube-proxy hear that a pod is going away a moment after
+          # the pod does (Traefik applies changes at most every 2 s), and keep
+          # sending it requests until then. Without the wait, uvicorn closed its
+          # port first and those requests failed with 502 on every rolling
+          # update; the cluster test caught it. Needs Kubernetes 1.30 or later,
+          # and fits in the default 30 s grace period.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           resources:
             requests:
               cpu: 100m
