@@ -69,15 +69,8 @@ jobs:
             docker run --rm -i ghcr.io/hadolint/hadolint:v2.15.1 < "$file"
           done
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12.14"
-
       # Builds both images, then runs Redis, the mock and the gateway under the
       # pod constraints from k8s/ (UID, read-only filesystem, no capabilities)
       # and sends a request through all three.
       - name: Build the images and run them as the pods do
-        run: |
-          pip install pyyaml==6.0.2  # the script reads the gateway's config out of its ConfigMap
-          scripts/smoke-test.sh
+        run: scripts/smoke-test.sh

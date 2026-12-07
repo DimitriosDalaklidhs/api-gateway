@@ -1,0 +1,44 @@
+# The gateway, Redis and the mock service, as one Kustomize build.
+# Apply from the repository root:
+#
+#   kubectl apply -k .
+#
+# The monitoring stack in k8s/monitoring/ is applied on its own, and
+# k8s/ingress/ adds a public entrance on top of this (see its kustomization).
+#
+# Not in here, on purpose: the Secret. The gateway and Redis expect one named
+# gateway-secret with the keys JWT_SECRET_KEY and REDIS_PASSWORD; create it on
+# the cluster first (README, "First deploy"). A Secret is only base64-encoded,
+# not encrypted: anyone allowed to read Secrets in the namespace can read it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - k8s/00-namespace.yaml
+  - k8s/10-redis.yaml
+  - k8s/30-gateway.yaml
+  - k8s/40-mock-service.yaml
+  - k8s/50-network-policy.yaml
+
+# The gateway's ConfigMap is built from gateway/config.yaml, the same file the
+# app reads locally and in Compose, so there is one copy of the config.
+# Kustomize adds a hash of the contents to the ConfigMap's name and puts that
+# name in the Deployment, so a config change changes the pod template and
+# rolls the pods. Old ConfigMaps stay behind, which is what lets
+# `kubectl rollout undo` go back to the config a previous version ran with.
+configMapGenerator:
+  - name: gateway-config
+    namespace: gateway
+    files:
+      - config.yaml=gateway/config.yaml
+
+# The Deployments name their images "gateway" and "mock-service". This is the
+# one place those names become real images. The moving tags here are what a
+# first install starts from; scripts/deploy.sh swaps in one commit's tags.
+images:
+  - name: gateway
+    newName: ghcr.io/dimitriosdalaklidhs/api-gateway
+    newTag: gateway
+  - name: mock-service
+    newName: ghcr.io/dimitriosdalaklidhs/api-gateway
+    newTag: mock
