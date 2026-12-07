@@ -1,12 +1,15 @@
-# The workflows pin every action to a commit ID, which never moves, so they
-# don't pick up fixes on their own. Dependabot checks weekly and opens one pull
-# request that moves the IDs and their version comments together.
 version: 2
 updates:
+  # The actions in the workflows are pinned to commit IDs; this moves them
+  # forward once a week, in one pull request
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    # A release is proposed only once it is a week old. A compromised release
+    # is usually caught and pulled within days, before it would reach here.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
