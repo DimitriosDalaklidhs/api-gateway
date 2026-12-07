@@ -19,7 +19,7 @@ jobs:
 
     services:
       redis:
-        image: redis:7-alpine
+        image: redis:7.4.12-alpine   # the version k8s/10-redis.yaml runs
         ports:
           - 6379:6379
         options: >-
