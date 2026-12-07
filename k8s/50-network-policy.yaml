@@ -1,6 +1,9 @@
 # ── Network policies: who may connect to what in this namespace ─────────────
 # Without any, every pod in the cluster can open a connection to Redis and to
 # the mock service directly, which makes the gateway in front of them optional.
+# The second half of this file does the same for connections going out: a pod
+# here that someone took over can't reach the internet or the rest of the
+# cluster from it.
 #
 # k3s enforces these with its built-in policy controller. Two things are never
 # blocked by a NetworkPolicy: traffic from the pod's own node (so the kubelet's
@@ -77,6 +80,63 @@ spec:
         - podSelector:
             matchLabels:
               app: gateway
+      ports:
+        - protocol: TCP
+          port: 8010
+---
+# ── Outgoing ─────────────────────────────────────────────────────────────────
+# Nothing goes out either, unless a policy below allows it. Redis and the mock
+# service call nothing, so they get no rule at all. Answers to connections a
+# pod accepted are never blocked: a policy only governs who starts one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: gateway
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+---
+# The gateway resolves names and calls Redis and the mock service, nothing
+# else. A new downstream in config.yaml needs its own rule here, or its
+# requests fail as if it were down: no connection, so 502 and an opening breaker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-allow-egress
+  namespace: gateway
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Egress
+  egress:
+    # Cluster DNS (CoreDNS in kube-system, which k3s labels k8s-app=kube-dns)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: redis
+      ports:
+        - protocol: TCP
+          port: 6379
+    - to:
+        - podSelector:
+            matchLabels:
+              app: mock-service
       ports:
         - protocol: TCP
           port: 8010
