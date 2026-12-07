@@ -1,0 +1,27 @@
+# ── The public entrance: internet → Traefik → gateway, HTTPS only ────────────
+# A Kustomize component: it changes the main build rather than standing on its
+# own, and it is off until it is listed in the root kustomization.yaml.
+#
+# To turn it on (README, "Public entrance"):
+#   1. Point a domain at the server and write it in ingress.yaml, twice.
+#   2. Once per cluster: install cert-manager and apply cluster-setup.yaml.
+#   3. Uncomment the two "components" lines in the root kustomization.yaml and
+#      deploy as usual. Every deploy after that includes this.
+#
+# What it changes:
+#   - ingress.yaml: Traefik, which k3s runs, routes a list of public paths to
+#     the gateway with a Let's Encrypt certificate, and turns away request
+#     bodies over 10 MiB.
+#   - gateway-patch.yaml: the gateway takes the client's address from
+#     X-Forwarded-For, so limits and bans apply per client, not to Traefik.
+#   - network-policy-patch.yaml: only Traefik and Prometheus may connect to the
+#     gateway, which is what makes trusting that header safe.
+#   - network-policy.yaml: lets cert-manager's challenge through.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - ingress.yaml
+  - network-policy.yaml
+patches:
+  - path: gateway-patch.yaml
+  - path: network-policy-patch.yaml

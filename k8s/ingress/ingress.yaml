@@ -1,0 +1,73 @@
+# The paths below are the only ones the internet can reach. Everything else
+# gets Traefik's 404 and never touches the gateway: /admin and /metrics (no
+# auth), /auth/token (signs a token for anyone), /public (nothing serves it in
+# this cluster) and the mock's test helpers under /mock/mock, where anyone
+# could switch on failure mode for everyone.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  namespace: gateway
+  annotations:
+    # HTTPS only. Port 80 serves nothing but Let's Encrypt's challenge.
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    # Traefik takes TLS for a router from this annotation; spec.tls below only
+    # names the certificate. k3s's Traefik turns TLS on for its HTTPS port
+    # anyway, but this doesn't depend on that.
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    # <namespace>-<name> of the Middleware below
+    traefik.ingress.kubernetes.io/router.middlewares: gateway-body-limit@kubernetescrd
+    # cert-manager requests the certificate into gateway-tls and renews it.
+    # Until then, Traefik serves its own self-signed one.
+    cert-manager.io/cluster-issuer: letsencrypt
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - api.example.com        # your domain, the same as below
+      secretName: gateway-tls
+  rules:
+    - host: api.example.com      # your domain
+      http:
+        paths:
+          # Need a token (auth_required in config.yaml)
+          - path: /users
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8000
+          - path: /orders
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8000
+          # Open: the same mock data without a token
+          - path: /mock/users
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8000
+          - path: /mock/orders
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8000
+---
+# Bodies over 10 MiB get 413 from Traefik. The gateway reads a whole body into
+# memory before forwarding it: one 200 MB POST took it from 76 MB to 468 MB.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: body-limit
+  namespace: gateway
+spec:
+  buffering:
+    maxRequestBodyBytes: 10485760

@@ -3,8 +3,9 @@
 #
 #   kubectl apply -k .
 #
-# The monitoring stack in k8s/monitoring/ is applied on its own, and
-# k8s/ingress/ adds a public entrance on top of this (see its kustomization).
+# The monitoring stack in k8s/monitoring/ is applied on its own. The public
+# entrance in k8s/ingress/ is part of this build once it is turned on at the
+# bottom of this file.
 #
 # Not in here, on purpose: the Secret. The gateway and Redis expect one named
 # gateway-secret with the keys JWT_SECRET_KEY and REDIS_PASSWORD; create it on
@@ -42,3 +43,9 @@ images:
   - name: mock-service
     newName: ghcr.io/dimitriosdalaklidhs/api-gateway
     newTag: mock
+
+# The public entrance (k8s/ingress/): Traefik, HTTPS and a body limit in front
+# of the gateway. Off until there is a domain for it; read
+# k8s/ingress/kustomization.yaml before uncommenting these two lines.
+# components:
+#   - k8s/ingress
