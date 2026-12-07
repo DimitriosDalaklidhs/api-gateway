@@ -55,6 +55,16 @@ jobs:
           docker run --rm --entrypoint /bin/promtool -v "$PWD/prometheus:/etc/prometheus:ro" \
             prom/prometheus:v3.14.0 check config /etc/prometheus/prometheus.yml
 
+      # The same for Alertmanager's routing and receivers, with amtool from the
+      # image the cluster runs
+      - name: Check the Alertmanager config
+        run: |
+          mkdir alertmanager
+          python scripts/configmap_file.py k8s/monitoring/15-alertmanager.yaml alertmanager-config alertmanager.yml \
+            > alertmanager/alertmanager.yml
+          docker run --rm --entrypoint /bin/amtool -v "$PWD/alertmanager:/etc/alertmanager:ro" \
+            prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
+
   terraform:
     name: Terraform
     runs-on: ubuntu-latest
