@@ -30,7 +30,7 @@ data:
       backoff_factor: 0.5
       retry_on_status: [500, 502, 503, 504]
     proxy:
-      timeout_seconds: 30
+      timeout_seconds: 5
       connect_timeout_seconds: 5
     routes:
       - path: "/users"

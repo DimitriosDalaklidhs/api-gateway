@@ -585,7 +585,9 @@ Gateway:
   two replicas reaching a transition at the same moment can both act and let an
   extra probe through. A Lua script per transition would close that gap.
 - **Timeouts are per attempt.** A downstream that hangs holds a GET for three
-  attempts of 30 seconds each plus the backoff between them.
+  attempts of 5 seconds each plus the backoff between them, about 16.5 seconds
+  (measured 91.5 seconds before the timeout came down from 30). A deadline for
+  the whole request would need a code change.
 - **No upstream connection pooling.** Each proxied request opens a new HTTP
   client, so every call pays for a fresh TCP handshake.
 - **The cache has one TTL.** It skips responses that are not meant for sharing, but it does not
