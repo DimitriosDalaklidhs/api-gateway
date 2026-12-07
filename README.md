@@ -221,11 +221,15 @@ set them in the same line:
   pods that never call the API. The gateway logs to stdout only.
   `scripts/smoke-test.sh` starts the images under the same constraints with
   Docker, and CI runs it on every change.
-- **Network policies deny ingress by default.** Redis and the mock service
+- **Network policies deny by default, in and out.** Redis and the mock service
   accept connections from gateway pods only, Prometheus from Grafana only,
   Alertmanager from Prometheus only, and the gateway's port stays open to the
-  cluster. k3s enforces them with its built-in controller; a cluster whose
-  network plugin does not implement NetworkPolicy ignores them.
+  cluster. Going out, the gateway may reach DNS, Redis and the mock service and
+  nothing else, and Redis and the mock may reach nothing; a new downstream needs
+  its own rule. The monitoring namespace keeps outgoing traffic open, since
+  Prometheus needs the Kubernetes API and Alertmanager the internet. k3s enforces
+  the policies with its built-in controller; a cluster whose network plugin does
+  not implement NetworkPolicy ignores them.
 - **Redis has a password and a memory cap.** The cap sits below the container's
   memory limit, and only keys with an expiry can be evicted (cache entries and
   counters), so memory pressure cannot close an open breaker.
