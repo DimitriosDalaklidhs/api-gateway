@@ -2,8 +2,9 @@
 # Deploys this checkout to a throwaway k3s cluster and checks what only a real
 # cluster can show: the pods start under their constraints, the network
 # policies block what they should, the public entrance (k8s/ingress/) routes,
-# limits and rewrites requests as described, and Prometheus scrapes the
-# gateway. Each check prints "ok" or "FAIL".
+# limits and rewrites requests as described, a rolling restart drops no
+# requests, and Prometheus scrapes the gateway. Each check prints "ok" or
+# "FAIL".
 #
 # CI runs it in infra.yml. It runs the same on any machine with Docker, k3d,
 # kubectl, curl, jq, yq and openssl. It writes its own kubeconfig, so it never
@@ -185,6 +186,10 @@ retry 180 has_traefik_crds || fail "Traefik's CRDs never appeared"
 yq -i '.components = ["k8s/ingress"]' "$work/src/kustomization.yaml"
 kubectl apply -k "$work/overlay"
 kubectl -n gateway rollout status deploy/gateway --timeout=180s
+# The rollout is done once the new pods are ready, but the old ones serve the
+# old settings for 10 s more (preStop in 30-gateway.yaml)
+old_pods_gone() { [[ $(kubectl -n gateway get pods -l app=gateway --no-headers | wc -l) -eq 2 ]]; }
+retry 60 old_pods_gone || fail "the old gateway pods never went away"
 retry 180 has_traefik || fail "Traefik was never deployed"
 kubectl -n kube-system rollout status deploy/traefik --timeout=180s
 
@@ -224,6 +229,20 @@ traefik_ip=$(kubectl -n kube-system get pod -l app.kubernetes.io/name=traefik -o
 check "the client's own X-Forwarded-For is dropped" yes "$([[ $client != 6.6.6.6 ]] && echo yes || echo "no, $client")"
 check "the gateway records the client, not Traefik ($traefik_ip)" yes \
   "$([[ $client != "$traefik_ip" ]] && echo yes || echo "no, $client")"
+
+section "A rolling restart under traffic"
+# About ten requests a second through Traefik, the whole time the gateway's
+# pods are replaced. Every one must succeed.
+( while [[ ! -e $work/stop ]]; do api /mock/users; echo; sleep 0.1; done ) > "$work/codes" &
+traffic=$!
+kubectl -n gateway rollout restart deploy/gateway
+kubectl -n gateway rollout status deploy/gateway --timeout=180s
+retry 60 old_pods_gone || fail "the old gateway pods never went away"
+touch "$work/stop"
+wait "$traffic"
+printf '      %s requests\n' "$(wc -l < "$work/codes")"
+check "none failed while the pods were replaced" "" \
+  "$(grep -v '^200$' "$work/codes" | sort | uniq -c | xargs)"
 
 section "Network policies with the public entrance"
 check "from another namespace: now the gateway is closed too" \
