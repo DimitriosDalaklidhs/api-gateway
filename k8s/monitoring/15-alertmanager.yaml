@@ -1,0 +1,134 @@
+# ── Alertmanager: config + Deployment + Service ──────────────────────────────
+# Prometheus evaluates the alert rules and sends what fires here. Alertmanager
+# groups it, holds back alerts another one makes redundant, and sends the rest
+# to Discord through a webhook.
+#
+# The webhook URL is a secret and is NOT in this repo. Create it on the server:
+#   kubectl create secret generic alertmanager-discord -n monitoring \
+#     --from-literal=webhook-url='https://discord.com/api/webhooks/...'
+# Without it Alertmanager still runs and lists the alerts on its own page
+# (kubectl -n monitoring port-forward svc/alertmanager 9093:9093), but logs an
+# error for each notification it cannot send. It reads the file each time it
+# sends, so adding the Secret later needs no restart.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: monitoring
+data:
+  alertmanager.yml: |
+    route:
+      receiver: discord
+      group_by: [alertname]
+      group_wait: 30s        # collect what fires together into one message
+      group_interval: 5m
+      repeat_interval: 4h    # remind while an alert keeps firing
+    inhibit_rules:
+      # When no replica answers, a message per replica adds nothing
+      - source_matchers: [alertname="GatewayDown"]
+        target_matchers: [alertname="GatewayReplicaDown"]
+    receivers:
+      - name: discord
+        discord_configs:
+          - webhook_url_file: /etc/alertmanager-secrets/webhook-url
+            send_resolved: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  namespace: monitoring
+  labels:
+    app: alertmanager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alertmanager
+  template:
+    metadata:
+      labels:
+        app: alertmanager
+    spec:
+      # Alertmanager never calls the Kubernetes API, so it gets no token for it
+      automountServiceAccountToken: false
+      securityContext:
+        # The image runs as "nobody" by name; runAsNonRoot can only check a number
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: alertmanager
+          image: prom/alertmanager:v0.35.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true    # silences and notification state go to the emptyDir
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - --config.file=/etc/alertmanager/alertmanager.yml
+            - --storage.path=/alertmanager
+            # One replica: no cluster of Alertmanagers to gossip with
+            - --cluster.listen-address=
+          ports:
+            - name: http
+              containerPort: 9093
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/alertmanager
+              readOnly: true
+            # Beside the config, not inside it: a mount point inside a
+            # read-only volume can't be created
+            - name: webhook
+              mountPath: /etc/alertmanager-secrets
+              readOnly: true
+            - name: data
+              mountPath: /alertmanager
+      volumes:
+        - name: config
+          configMap:
+            name: alertmanager-config
+        - name: webhook
+          secret:
+            secretName: alertmanager-discord
+            optional: true    # runs without it; see the top of this file
+            items:
+              - key: webhook-url
+                path: webhook-url
+        - name: data
+          emptyDir: {}   # silences are lost on restart, like Prometheus's history
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  namespace: monitoring
+spec:
+  type: ClusterIP
+  selector:
+    app: alertmanager
+  ports:
+    - name: http
+      port: 9093
+      targetPort: http

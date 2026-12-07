@@ -48,6 +48,12 @@ data:
     rule_files:
       - /etc/prometheus/alerts.yml
 
+    # Where firing alerts go (15-alertmanager.yaml)
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets: ["alertmanager.monitoring.svc:9093"]
+
     scrape_configs:
       # Every gateway replica, scraped directly (not through the Service,
       # which would hit a random pod each time). Opt-in via pod annotations.
@@ -83,9 +89,8 @@ data:
         static_configs:
           - targets: ["localhost:9090"]
 
-  # Alert rules. Prometheus evaluates them every 15s and lists them on its
-  # Alerts page. Nothing delivers them anywhere: that takes an Alertmanager
-  # and a place to send to (README, Known limitations).
+  # Alert rules. Prometheus evaluates them every 15s, lists them on its Alerts
+  # page and sends the firing ones to Alertmanager, which delivers them.
   alerts.yml: |
     groups:
       - name: gateway

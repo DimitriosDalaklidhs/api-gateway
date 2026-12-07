@@ -70,7 +70,7 @@ flowchart LR
 │   ├── 30-gateway.yaml        # Deployment (2 replicas, scrape annotations) + Service
 │   ├── 40-mock-service.yaml   # Deployment + Service
 │   ├── 50-network-policy.yaml # Who may connect to what
-│   └── monitoring/            # Prometheus + alert rules, Grafana, dashboard, network policy
+│   └── monitoring/            # Prometheus + alert rules, Alertmanager, Grafana, dashboard, network policy
 │
 ├── scripts/
 │   ├── smoke-test.sh          # Runs the images under the pod constraints, in CI or locally
@@ -222,10 +222,10 @@ set them in the same line:
   `scripts/smoke-test.sh` starts the images under the same constraints with
   Docker, and CI runs it on every change.
 - **Network policies deny ingress by default.** Redis and the mock service
-  accept connections from gateway pods only, Prometheus from Grafana only, and
-  the gateway's port stays open to the cluster. k3s enforces them with its
-  built-in controller; a cluster whose network plugin does not implement
-  NetworkPolicy ignores them.
+  accept connections from gateway pods only, Prometheus from Grafana only,
+  Alertmanager from Prometheus only, and the gateway's port stays open to the
+  cluster. k3s enforces them with its built-in controller; a cluster whose
+  network plugin does not implement NetworkPolicy ignores them.
 - **Redis has a password and a memory cap.** The cap sits below the container's
   memory limit, and only keys with an expiry can be evicted (cache entries and
   counters), so memory pressure cannot close an open breaker.
@@ -292,16 +292,23 @@ same shared state. Health probes and scrapes are left out of the HTTP metrics.
   scrapes each replica directly rather than through the Service, which would hit
   a random pod each time. Its RBAC is a Role that can only list pods in the
   `gateway` namespace. 15s scrapes, 3 days / 1 GB retention, `emptyDir` storage.
+- **Alertmanager** receives the alerts Prometheus fires, groups them, and sends
+  them to a Discord channel through a webhook. Silences live in `emptyDir`,
+  like Prometheus's history.
 - **Grafana** is provisioned entirely from code: the datasource and an
   *API Gateway* dashboard with request rate, 5xx rate, latency percentiles,
   breaker state per route, Redis status and traffic per replica.
 
-Neither is exposed publicly. Grafana is reached through an SSH tunnel:
+None of them is exposed publicly. Grafana is reached through an SSH tunnel:
 
 ```bash
 kubectl apply -f k8s/monitoring/00-namespace.yaml
 kubectl create secret generic grafana-admin -n monitoring \
   --from-literal=password="$(openssl rand -base64 18)"
+# Optional: where alerts go. A Discord channel's webhook URL
+# (Channel settings > Integrations > Webhooks)
+kubectl create secret generic alertmanager-discord -n monitoring \
+  --from-literal=webhook-url='https://discord.com/api/webhooks/...'
 kubectl apply -f k8s/monitoring/
 
 # On your PC: tunnel port 3000 to the server
@@ -330,8 +337,14 @@ Prometheus evaluates six rules, kept next to its config in
 | `GatewayRedisUnreachable` | A replica has been unable to reach Redis for 2 minutes, so it is failing open |
 
 They show on Prometheus's Alerts page
-(`kubectl -n monitoring port-forward svc/prometheus 9090:9090`). Nothing
-delivers them to anyone yet; see Known limitations.
+(`kubectl -n monitoring port-forward svc/prometheus 9090:9090`), and the
+firing ones go to Alertmanager, which sends them to Discord: grouped by alert,
+repeated every 4 hours while they keep firing, and once more when they
+resolve. While `GatewayDown` fires, the per-replica `GatewayReplicaDown`
+messages are held back. Without the `alertmanager-discord` Secret, Alertmanager
+still lists them (`kubectl -n monitoring port-forward svc/alertmanager 9093:9093`)
+and logs each message it could not send. Its config is checked by `amtool` on
+every change.
 
 ## Configuration
 
@@ -587,8 +600,10 @@ Infrastructure:
   included.
 - **Deploys are one command, not zero**, until the optional deploy job is set
   up. The command, or the job, applies a commit's manifests and images together.
-- **Alerts are not delivered.** The rules are evaluated, but there is no
-  Alertmanager and nowhere to send to, so someone has to look.
+- **Alerts reach Discord only once its webhook Secret exists.** Until then they
+  wait on Alertmanager's page for someone to look. Alertmanager itself is one
+  replica on the same node it watches: if the node goes down, so does the
+  alerting.
 - **Prometheus history is ephemeral** (`emptyDir`), a deliberate cost trade-off.
 - **No cluster in CI.** The manifests are checked against the API schemas and
   the images are run under the pod constraints, but nothing applies them to a
