@@ -1,0 +1,12 @@
+# The workflows pin every action to a commit ID, which never moves, so they
+# don't pick up fixes on their own. Dependabot checks weekly and opens one pull
+# request that moves the IDs and their version comments together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

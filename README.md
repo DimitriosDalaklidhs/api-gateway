@@ -60,7 +60,8 @@ flowchart LR
 │   ├── main.yml               # CI: ruff + pytest, then both images built and run as the pods run them
 │   ├── infra.yml              # Infra checks: manifests, Prometheus config and rules, Terraform
 │   ├── scan.yml               # Image scan: Trivy, on changes and every week
-│   └── cd.yml                 # CD: build both images, push to GHCR, optional deploy
+│   └── cd.yml                 # CD: build both images, scan them, push to GHCR, optional deploy
+├── .github/dependabot.yml     # Weekly pull request moving the pinned actions forward
 │
 ├── kustomization.yaml         # Kustomize build of k8s/: ConfigMap from gateway/config.yaml, image tags
 ├── k8s/                       # Kubernetes manifests (apply with `kubectl apply -k .`)
@@ -480,21 +481,28 @@ packages that came with the Python base image, which is rebuilt only every few
 weeks. The Dockerfiles now install Debian's security updates at build time.
 
 **CD** runs after CI succeeds on a push to `main`, on the exact commit CI tested.
-It builds the gateway and mock images and pushes them to GHCR with a moving tag
-and a SHA tag, authenticated by the workflow's own `GITHUB_TOKEN`, so no registry
-secrets exist. Pull requests never publish. The `workflow_run` branch filter
+It builds the gateway and mock images, runs the same Trivy scan on both, and only
+if both pass pushes them to GHCR with a moving tag and a SHA tag. So a release
+does have a commit behind it, and a fixable HIGH or CRITICAL finding stops it
+before anything is published. The push is authenticated by the workflow's own
+`GITHUB_TOKEN`, so no registry secrets exist, and only the publish job is allowed
+to write packages. Pull requests never publish. The `workflow_run` branch filter
 alone would let one through: it matches the branch the CI run came from, so a
 fork's branch named `main` passes it. The job also checks the event and repository.
-A second job can then deploy the SHA tag; see "Automatic deploys".
+A second job can then deploy the commit; see "Automatic deploys".
 
 **Pinned versions.** The base image is pinned to `python:3.12.14-slim` and CI
 uses the same interpreter, so a rebuild can't change Python underneath the code.
 `ruff` is pinned with an explicit rule set in `ruff.toml`, after an unpinned
 release turned the build red with no code change. The packages the code
 imports are pinned in `requirements.txt`, and so is Starlette, which FastAPI
-would otherwise choose; what those pull in beyond that is not. Actions from
-outside GitHub are pinned to commit IDs: a tag on someone else's repository can
-be moved, and in March 2026 the tags of the scan action used here were. Porting
+would otherwise choose; what those pull in beyond that is not. Every action,
+GitHub's own included, is pinned to a commit ID: a tag can be moved, and in
+March 2026 the tags of the scan action used here were. Dependabot opens a weekly
+pull request that moves the IDs forward. No checkout keeps git credentials
+behind, since no job pushes with git. `zizmor`, a workflow security linter,
+reports nothing; the one rule it is told to skip is `workflow_run` in CD,
+which the publish job's checks make safe. Porting
 to Kubernetes also caught a startup crash: the image passed
 `--log-config /dev/null`, and `logging.config.fileConfig` rejects an empty
 file. It now uses `--no-access-log`.
