@@ -1,8 +1,9 @@
 name: Infra checks
 
 # Validates what CI's tests never load: the Kubernetes manifests, the
-# Prometheus config inside them, and the Terraform. Separate from CI because a
-# mistake here does not make an image unfit to publish.
+# Prometheus and Alertmanager configs inside them, the whole build on a
+# throwaway cluster, and the Terraform. Separate from CI because a mistake
+# here does not make an image unfit to publish.
 on:
   push:
     branches: ["main", "dev"]
@@ -77,6 +78,33 @@ jobs:
             > alertmanager/alertmanager.yml
           docker run --rm --entrypoint /bin/amtool -v "$PWD/alertmanager:/etc/alertmanager:ro" \
             prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
+
+  # The build on a real, throwaway k3s cluster, with the images built from
+  # this commit: the pods start under their constraints, the network policies
+  # block what they should, the public entrance routes, limits and rewrites
+  # requests, and Prometheus scrapes the gateway. k3d runs k3s inside Docker.
+  cluster:
+    name: Throwaway cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false  # nothing here pushes
+
+      # The binary from the release, checked against the checksum the release
+      # publishes, instead of the install script piped into bash
+      - name: Install k3d
+        run: |
+          curl -fsSLo k3d https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
+          echo "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  k3d" | sha256sum -c -
+          sudo install k3d /usr/local/bin/k3d
+          rm k3d
+
+      - name: Deploy to a throwaway k3s cluster and check it
+        run: scripts/cluster-test.sh
 
   terraform:
     name: Terraform

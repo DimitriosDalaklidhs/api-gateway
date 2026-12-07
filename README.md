@@ -58,7 +58,7 @@ flowchart LR
 .
 ├── .github/workflows/
 │   ├── main.yml               # CI: ruff + pytest, then both images built and run as the pods run them
-│   ├── infra.yml              # Infra checks: manifests, Prometheus and Alertmanager configs, Terraform
+│   ├── infra.yml              # Infra checks: manifests, Prometheus and Alertmanager configs, a throwaway cluster, Terraform
 │   ├── scan.yml               # Image scan: Trivy, on changes and every week
 │   └── cd.yml                 # CD: build both images, scan them, push to GHCR, optional deploy
 ├── .github/dependabot.yml     # Weekly pull request moving the pinned actions forward
@@ -75,6 +75,7 @@ flowchart LR
 │
 ├── scripts/
 │   ├── smoke-test.sh          # Runs the images under the pod constraints, in CI or locally
+│   ├── cluster-test.sh        # Deploys to a throwaway k3s cluster and checks it, in CI or locally
 │   ├── deploy.sh              # Puts one commit's manifests and images on the cluster, with rollback
 │   └── configmap_file.py      # Prints one file out of a ConfigMap manifest
 │
@@ -515,6 +516,26 @@ Redis, the mock and the gateway with Docker under the constraints the pods have
 `gateway/config.yaml`, which is what the ConfigMap holds) and sends a request
 through all three.
 
+The whole build gets one too. `scripts/cluster-test.sh` builds both images,
+starts a throwaway k3s cluster with k3d (k3s inside Docker), deploys the build
+and the monitoring stack, and checks what only a real cluster can show:
+
+- The pods start under their constraints, and the gateway reaches Redis and
+  the mock.
+- Network policies: from another namespace, Redis and the mock are blocked;
+  from a gateway pod, the internet is blocked. A pod with no policy reaches the
+  internet, so a block is the policy's doing.
+- The public entrance, switched on: the listed paths are routed and the rest
+  get 404, an 11 MiB body gets 413, the gateway records neither a forged
+  `X-Forwarded-For` nor Traefik's own address, and other namespaces can no
+  longer reach the gateway.
+- Prometheus scrapes both gateway replicas through the narrowed policy, and
+  reaches Alertmanager.
+
+It writes its own kubeconfig, so it can never act on another cluster, and it
+deletes the cluster at the end. It needs Docker, k3d, kubectl, curl, jq, yq and
+openssl.
+
 ## CI/CD
 
 **CI** runs on every push to `main` or `dev` and on pull requests, in two jobs.
@@ -528,8 +549,8 @@ strict mode over the rendered Kustomize build, both without and with the public
 entrance, and over the cluster setup file and the monitoring manifests, with
 Traefik's, cert-manager's and k3s's own kinds checked against schemas from the
 CRDs catalog; `promtool` on the Prometheus config and alert rules and `amtool`
-on the Alertmanager config, each taken out of its ConfigMap first; and
-`terraform fmt` and `validate`.
+on the Alertmanager config, each taken out of its ConfigMap first; the cluster
+test above, in a job of its own; and `terraform fmt` and `validate`.
 
 **Image scan** runs Trivy against the gateway image on changes and every
 Monday, and fails on HIGH or CRITICAL findings that have a fix. It is on a
@@ -640,8 +661,9 @@ Infrastructure:
 - **Single node.** No control-plane HA and no replicated storage; losing the VPS
   takes everything down. A multi-node setup would add etcd quorum, MetalLB and
   Longhorn.
-- **The public entrance has not run on a cluster yet.** Its manifests are only
-  checked against the API and CRD schemas. Either way `/admin/*` and `/metrics`
+- **The public entrance has not run on the real server.** The cluster test
+  runs it on k3d, but the certificate and the client's real address need a
+  domain and the server's own network. Either way `/admin/*` and `/metrics`
   have no auth, which is only acceptable while nothing routes them: any pod in
   the cluster can reach them, or Traefik and Prometheus only with the entrance
   on. Every pod allowed in is also trusted to set `X-Forwarded-For`.
@@ -652,9 +674,9 @@ Infrastructure:
   replica on the same node it watches: if the node goes down, so does the
   alerting.
 - **Prometheus history is ephemeral** (`emptyDir`), a deliberate cost trade-off.
-- **No cluster in CI.** The manifests are checked against the API schemas and
-  the images are run under the pod constraints, but nothing applies them to a
-  real cluster before the real one.
+- **The cluster test is not the server, and it does not gate CD.** It runs k3s
+  v1.35.11 in Docker on a CI runner, whatever version the server runs. Like the
+  other infra checks, a failure does not stop a release.
 
 Gateway:
 
