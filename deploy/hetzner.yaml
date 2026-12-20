@@ -1,0 +1,11 @@
+# Values for the Hetzner k3s cluster, on top of the chart's defaults
+# (charts/api-gateway/values.yaml). scripts/deploy.sh applies the file from the
+# commit it deploys, so a change here goes out like any other change: merged
+# to main, then deployed. The image tags and config.yaml are set by deploy.sh.
+#
+# The public entrance (README, "Public entrance"): once cert-manager and
+# k8s/cluster-setup.yaml are on the cluster and a DNS record points at the
+# server, set enabled to true and the domain as host.
+ingress:
+  enabled: false
+  host: ""

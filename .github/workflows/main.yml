@@ -19,7 +19,7 @@ jobs:
 
     services:
       redis:
-        image: redis:7.4.12-alpine   # the version k8s/10-redis.yaml runs
+        image: redis:7.4.12-alpine   # the version charts/api-gateway/values.yaml runs
         ports:
           - 6379:6379
         options: >-
@@ -74,7 +74,8 @@ jobs:
           done
 
       # Builds both images, then runs Redis, the mock and the gateway under the
-      # pod constraints from k8s/ (UID, read-only filesystem, no capabilities)
+      # pod constraints from the Helm chart (UID, read-only filesystem, no
+      # capabilities)
       # and sends a request through all three.
       - name: Build the images and run them as the pods do
         run: scripts/smoke-test.sh

@@ -1,0 +1,13 @@
+# The gateway's config.yaml: the file passed with --set-file config=..., as is.
+# The gateway's pods carry a hash of it (templates/gateway.yaml), so a new
+# config rolls them.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" . "component" "gateway") | nindent 4 }}
+data:
+  config.yaml: |
+    {{- required "config is empty: pass the gateway's config file with --set-file config=gateway/config.yaml" .Values.config | nindent 4 }}

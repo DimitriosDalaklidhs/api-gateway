@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Deploys this checkout to a throwaway k3s cluster and checks what only a real
-# cluster can show: the pods start under their constraints, the network
-# policies block what they should, the public entrance (k8s/ingress/) routes,
-# limits and rewrites requests as described, a rolling restart drops no
-# requests, and Prometheus scrapes the gateway. Each check prints "ok" or
-# "FAIL".
+# Installs the chart from this checkout on a throwaway k3s cluster and checks
+# what only a real cluster can show: the pods start under their constraints,
+# `helm test` passes, the network policies block what they should, the public
+# entrance (ingress.enabled) routes, limits and rewrites requests as described,
+# a rolling restart drops no requests, Prometheus scrapes the gateway, and
+# `helm rollback` puts a whole earlier revision back. Each check prints "ok"
+# or "FAIL".
 #
 # CI runs it in infra.yml. It runs the same on any machine with Docker, k3d,
-# kubectl, curl, jq, yq and openssl. It writes its own kubeconfig, so it never
+# kubectl, helm, curl, jq and openssl. It writes its own kubeconfig, so it never
 # touches another cluster, and it deletes the test cluster when it ends.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,6 +27,7 @@ finish() {
     kubectl get pods -A -o wide || true
     kubectl get events -A --sort-by=.lastTimestamp | tail -25 || true
     kubectl -n gateway logs -l app=gateway --tail=20 --prefix || true
+    helm -n gateway history gateway || true
   fi
   k3d cluster delete "$cluster" >/dev/null 2>&1 || true
   rm -rf "$work"
@@ -103,60 +105,35 @@ k3d cluster create "$cluster" --image "$k3s_image" --port "$https_port:443@loadb
 k3d kubeconfig get "$cluster" > "$KUBECONFIG"
 k3d image import gateway:ci mock:ci --cluster "$cluster"
 
-# The build is deployed from a copy of the files it reads, so that switching
-# the public entrance on and off never edits the checkout. The overlay swaps
-# in the images built above: they are already in the cluster, and pulling
-# them would fail.
-mkdir -p "$work/src/gateway" "$work/overlay"
-cp -r kustomization.yaml k8s "$work/src/"
-cp gateway/config.yaml "$work/src/gateway/"
-cat > "$work/overlay/kustomization.yaml" <<'EOF'
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-resources:
-  - ../src
-patches:
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: gateway
-        namespace: gateway
-      spec:
-        template:
-          spec:
-            containers:
-              - name: gateway
-                image: gateway:ci
-                imagePullPolicy: Never
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: mock-service
-        namespace: gateway
-      spec:
-        template:
-          spec:
-            containers:
-              - name: mock-service
-                image: mock:ci
-                imagePullPolicy: Never
-EOF
+# The chart from this checkout, with the images built above: they are already
+# in the cluster, and pulling them would fail. `helm upgrade --install` waits
+# until every pod is ready; the public entrance is switched with --set below.
+release=(gateway charts/api-gateway --namespace gateway
+  --set-file config=gateway/config.yaml
+  --set gateway.image.repository=gateway --set-string gateway.image.tag=ci
+  --set gateway.image.pullPolicy=Never
+  --set mockService.image.repository=mock --set-string mockService.image.tag=ci
+  --set mockService.image.pullPolicy=Never
+  --wait --timeout 5m)
 
-section "Deploy without the public entrance, and the monitoring stack"
-yq -i 'del(.components)' "$work/src/kustomization.yaml"
-kubectl apply -f k8s/00-namespace.yaml -f k8s/monitoring/00-namespace.yaml
+helm_test() {   # helm_test <what>: the chart's end-to-end test, with its output
+  if helm test gateway --namespace gateway --logs --timeout 2m; then
+    printf 'ok    %s\n' "$1"
+  else
+    fail "$1"
+  fi
+}
+
+section "Install the chart without the public entrance, and the monitoring stack"
+kubectl create namespace gateway
+kubectl apply -f k8s/monitoring/00-namespace.yaml
 kubectl -n gateway create secret generic gateway-secret \
   --from-literal=JWT_SECRET_KEY="$(openssl rand -hex 32)" \
   --from-literal=REDIS_PASSWORD="$(openssl rand -hex 16)"
 kubectl -n monitoring create secret generic grafana-admin \
   --from-literal=password="$(openssl rand -hex 16)"
-kubectl apply -k "$work/overlay"
+helm upgrade --install "${release[@]}"
 kubectl apply -f k8s/monitoring/
-for deployment in redis mock-service gateway; do
-  kubectl -n gateway rollout status "deploy/$deployment" --timeout=180s
-done
 for deployment in prometheus alertmanager grafana; do
   kubectl -n monitoring rollout status "deploy/$deployment" --timeout=180s
 done
@@ -166,6 +143,9 @@ port_forward gateway gateway 8000   # port-forward is never blocked by a network
 check "it reaches Redis" ok "$(curl -fsS localhost:8000/admin/health | jq -r .redis)"
 check "it reaches the mock" 200 "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/mock/users)"
 stop_port_forwards
+helm_test "helm test passes: a pod reaches Redis and the mock through the gateway"
+check "the test's own network policies are gone again" "" \
+  "$(kubectl -n gateway get networkpolicy gateway-test-egress gateway-allow-test --ignore-not-found -o name)"
 
 section "Network policies"
 # 1.1.1.1 is a control: a pod with no policy reaches the internet, so a block
@@ -177,17 +157,15 @@ check "from a gateway pod: Redis and the mock are open, the internet is not" \
   "$(lines 'redis:6379 open' 'mock-service:8010 open' '1.1.1.1:443 blocked')" \
   "$(kubectl -n gateway exec deploy/gateway -- python -c "$probe_py" redis:6379 mock-service:8010 1.1.1.1:443)"
 
-section "Deploy with the public entrance"
-# The component's Middleware needs Traefik's CRDs, which k3s installs in the
+section "Upgrade to the public entrance"
+# The chart's Middleware needs Traefik's CRDs, which k3s installs in the
 # background after it starts
 has_traefik_crds() { kubectl get crd middlewares.traefik.io >/dev/null 2>&1; }
 has_traefik() { kubectl -n kube-system get deploy traefik >/dev/null 2>&1; }
 retry 180 has_traefik_crds || fail "Traefik's CRDs never appeared"
-yq -i '.components = ["k8s/ingress"]' "$work/src/kustomization.yaml"
-kubectl apply -k "$work/overlay"
-kubectl -n gateway rollout status deploy/gateway --timeout=180s
+helm upgrade --install "${release[@]}" --set ingress.enabled=true --set ingress.host=api.example.com
 # The rollout is done once the new pods are ready, but the old ones serve the
-# old settings for 10 s more (preStop in 30-gateway.yaml)
+# old settings for 10 s more (preStop in templates/gateway.yaml)
 old_pods_gone() { [[ $(kubectl -n gateway get pods -l app=gateway --no-headers | wc -l) -eq 2 ]]; }
 retry 60 old_pods_gone || fail "the old gateway pods never went away"
 retry 180 has_traefik || fail "Traefik was never deployed"
@@ -248,6 +226,9 @@ section "Network policies with the public entrance"
 check "from another namespace: now the gateway is closed too" \
   "$(lines 'gateway.gateway:8000 blocked' 'redis.gateway:6379 blocked' 'mock-service.gateway:8010 blocked')" \
   "$(probe_from_outside gateway.gateway:8000 redis.gateway:6379 mock-service.gateway:8010)"
+# The test brings its own policies, so it still gets through while the
+# gateway takes Traefik and Prometheus only
+helm_test "helm test passes with the gateway closed to the cluster"
 
 section "Monitoring"
 port_forward monitoring prometheus 9090
@@ -268,5 +249,19 @@ check "Prometheus knows its Alertmanager" 1 \
 check "and reaches it through the network policy" OK \
   "$(kubectl -n monitoring exec deploy/prometheus -- wget -qO- -T 5 http://alertmanager:9093/-/ready)"
 stop_port_forwards
+
+section "Rolling back"
+# Revision 1 had no public entrance. A rollback puts that whole revision back,
+# not only the pod templates the way `kubectl rollout undo` did: the Ingress
+# goes, and the gateway's network policy opens to the cluster again.
+helm rollback gateway 1 --namespace gateway --wait --timeout 5m
+retry 60 old_pods_gone || fail "the old gateway pods never went away"
+check "the release is at revision 3, a rollback to 1" "Rollback to 1" \
+  "$(helm history gateway --namespace gateway --max 1 -o json | jq -r '.[0].description')"
+check "the Ingress is gone" "" "$(kubectl -n gateway get ingress gateway --ignore-not-found -o name)"
+check "from another namespace: the gateway is open again, Redis and the mock are not" \
+  "$(lines 'gateway.gateway:8000 open' 'redis.gateway:6379 blocked' 'mock-service.gateway:8010 blocked')" \
+  "$(probe_from_outside gateway.gateway:8000 redis.gateway:6379 mock-service.gateway:8010)"
+helm_test "helm test passes on the rolled-back release"
 
 section "All checks passed"

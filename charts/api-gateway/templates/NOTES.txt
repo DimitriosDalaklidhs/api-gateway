@@ -1,0 +1,17 @@
+The gateway ({{ .Values.gateway.replicas }} replicas, {{ include "api-gateway.image" .Values.gateway.image }}), Redis and the mock service are deployed in namespace {{ .Release.Namespace }}.
+
+Check them end to end, through the gateway to Redis and the mock:
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }} --logs
+
+Reach the gateway from this machine:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/gateway 8000:8000
+  curl localhost:8000/admin/health
+{{- if .Values.ingress.enabled }}
+
+Public entrance, HTTPS only, for {{ join ", " .Values.ingress.paths }}:
+  https://{{ .Values.ingress.host }}{{ first .Values.ingress.paths }}
+{{- end }}
+
+History and rollback:
+  helm history {{ .Release.Name }} -n {{ .Release.Namespace }}
+  helm rollback {{ .Release.Name }} -n {{ .Release.Namespace }}

@@ -1,9 +1,9 @@
 name: Infra checks
 
-# Validates what CI's tests never load: the Kubernetes manifests, the
-# Prometheus and Alertmanager configs inside them, the whole build on a
-# throwaway cluster, and the Terraform. Separate from CI because a mistake
-# here does not make an image unfit to publish.
+# Validates what CI's tests never load: the Helm chart and the Kubernetes
+# manifests, the Prometheus and Alertmanager configs inside them, the chart
+# installed on a throwaway cluster, and the Terraform. Separate from CI
+# because a mistake here does not make an image unfit to publish.
 on:
   push:
     branches: ["main", "dev"]
@@ -24,24 +24,36 @@ jobs:
         with:
           persist-credentials: false  # nothing here pushes
 
-      # What gets validated is what the cluster would receive: the rendered
-      # Kustomize build, with the generated ConfigMap and the real image names.
-      # It is rendered both ways, without the public entrance (k8s/ingress/)
-      # and with it, whichever kustomization.yaml has on. kubectl and yq come
-      # with the runner, and kubectl has Kustomize built in.
-      - name: Render the Kustomize build, with and without the public entrance
+      # The binary from the release, checked against its published checksum,
+      # instead of the install script piped into bash. The server runs the
+      # same version (README, "Deployment: Hetzner + k3s").
+      - name: Install Helm
         run: |
-          yq -i 'del(.components)' kustomization.yaml
-          kubectl kustomize . > rendered.yaml
-          yq -i '.components = ["k8s/ingress"]' kustomization.yaml
-          kubectl kustomize . > rendered-public.yaml
-          git checkout kustomization.yaml
+          curl -fsSLo helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz" | sha256sum -c -
+          tar -xzf helm.tar.gz linux-amd64/helm
+          sudo install linux-amd64/helm /usr/local/bin/helm
+          rm -rf helm.tar.gz linux-amd64
+
+      # What gets validated is what the cluster would receive: the chart
+      # rendered with config.yaml and the real image names, both ways, without
+      # the public entrance and with it. Every helm command here also checks
+      # the values against values.schema.json; --strict fails lint on warnings
+      # too. The render includes the `helm test` pod and its policies.
+      - name: Lint and render the chart, with and without the public entrance
+        run: |
+          chart=(charts/api-gateway --set-file config=gateway/config.yaml --kube-version 1.35.0)
+          public=(--set ingress.enabled=true --set ingress.host=api.example.com)
+          helm lint --strict "${chart[@]}" --values deploy/hetzner.yaml
+          helm lint --strict "${chart[@]}" "${public[@]}"
+          helm template gateway "${chart[@]}" --namespace gateway --values deploy/hetzner.yaml > rendered.yaml
+          helm template gateway "${chart[@]}" --namespace gateway "${public[@]}" > rendered-public.yaml
 
       # -strict rejects fields the API does not define and duplicate keys, so a
-      # misspelled field fails here, in review, not at `kubectl apply`.
-      # Keep -kubernetes-version at or below the version the cluster runs.
-      # Traefik's, cert-manager's and k3s's own kinds are checked against the
-      # schemas in the CRDs catalog, at a fixed commit.
+      # misspelled field fails here, in review, not at deploy time.
+      # Keep -kubernetes-version (and --kube-version above) at or below the
+      # version the cluster runs. Traefik's, cert-manager's and k3s's own kinds
+      # are checked against the schemas in the CRDs catalog, at a fixed commit.
       - name: Validate against the Kubernetes API schemas
         env:
           CRD_SCHEMAS: https://raw.githubusercontent.com/datreeio/CRDs-catalog/b47880ea17febcd167ee477066b2dee882a5c37a/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json
@@ -49,7 +61,7 @@ jobs:
           docker run --rm -v "$PWD:/w:ro" ghcr.io/yannh/kubeconform:v0.8.0 \
             -strict -summary -kubernetes-version 1.35.0 \
             -schema-location default -schema-location "$CRD_SCHEMAS" \
-            /w/rendered.yaml /w/rendered-public.yaml /w/k8s/ingress/cluster-setup.yaml /w/k8s/monitoring
+            /w/rendered.yaml /w/rendered-public.yaml /w/k8s/cluster-setup.yaml /w/k8s/monitoring
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -79,10 +91,11 @@ jobs:
           docker run --rm --entrypoint /bin/amtool -v "$PWD/alertmanager:/etc/alertmanager:ro" \
             prom/alertmanager:v0.35.1 check-config /etc/alertmanager/alertmanager.yml
 
-  # The build on a real, throwaway k3s cluster, with the images built from
-  # this commit: the pods start under their constraints, the network policies
-  # block what they should, the public entrance routes, limits and rewrites
-  # requests, and Prometheus scrapes the gateway. k3d runs k3s inside Docker.
+  # The chart on a real, throwaway k3s cluster, with the images built from
+  # this commit: the pods start under their constraints, `helm test` passes,
+  # the network policies block what they should, the public entrance routes,
+  # limits and rewrites requests, Prometheus scrapes the gateway, and a
+  # rollback puts a whole revision back. k3d runs k3s inside Docker.
   cluster:
     name: Throwaway cluster
     runs-on: ubuntu-latest
@@ -103,7 +116,16 @@ jobs:
           sudo install k3d /usr/local/bin/k3d
           rm k3d
 
-      - name: Deploy to a throwaway k3s cluster and check it
+      # As in the manifests job above
+      - name: Install Helm
+        run: |
+          curl -fsSLo helm.tar.gz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm.tar.gz" | sha256sum -c -
+          tar -xzf helm.tar.gz linux-amd64/helm
+          sudo install linux-amd64/helm /usr/local/bin/helm
+          rm -rf helm.tar.gz linux-amd64
+
+      - name: Install the chart on a throwaway k3s cluster and check it
         run: scripts/cluster-test.sh
 
   terraform:

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Put one commit on the cluster: its manifests and its images together. Then
-# wait for each Deployment and roll back whichever does not become ready.
+# Put one commit on the cluster: its chart, its config.yaml and its images
+# together, as a new revision of the Helm release. Then test the release end
+# to end, and go back to the previous revision if either step fails.
 #
 #   deploy.sh <7-character commit SHA>
 #
@@ -8,7 +9,7 @@
 # calls this script: through an SSH key that is allowed to run nothing else
 # (README, "Automatic deploys").
 #
-# The manifests come from a clone of the repository on the server, at REPO
+# The chart comes from a clone of the repository on the server, at REPO
 # (default ~/api-gateway). The script fetches main into it and reads the
 # commit from there without touching the clone's working tree.
 set -euo pipefail
@@ -23,13 +24,13 @@ if [[ ! "$sha" =~ ^[0-9a-f]{7}$ ]]; then
 fi
 
 repo="${REPO:-$HOME/api-gateway}"
-image="ghcr.io/dimitriosdalaklidhs/api-gateway"
-namespace="gateway"
+release=gateway
+namespace=gateway
 
 git -C "$repo" fetch --quiet origin main
 
 # Only commits on main: CD publishes images for nothing else, and a commit on
-# some other branch could carry manifests nobody has reviewed
+# some other branch could carry a chart nobody has reviewed
 if ! git -C "$repo" merge-base --is-ancestor "$sha" origin/main; then
   echo "$sha is not a commit on main" >&2
   exit 2
@@ -39,61 +40,39 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 # That commit's files, exactly as they are in it
-mkdir "$work/src" "$work/overlay"
-git -C "$repo" archive "$sha" | tar -x -C "$work/src"
+git -C "$repo" archive "$sha" | tar -x -C "$work"
 
-# The commit's own Kustomize build, with both images pinned to the tags CD
-# pushed for it. Those tags never move, so the cluster runs exactly this commit.
-# Patches by Deployment and container name, not an `images:` entry: after the
-# commit's build has run, both images share one name and differ only in tag.
-cat > "$work/overlay/kustomization.yaml" <<EOF
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-resources:
-  - ../src
-patches:
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: gateway
-        namespace: $namespace
-      spec:
-        template:
-          spec:
-            containers:
-              - name: gateway
-                image: $image:gateway-$sha
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: mock-service
-        namespace: $namespace
-      spec:
-        template:
-          spec:
-            containers:
-              - name: mock-service
-                image: $image:mock-$sha
-EOF
+# The commit's chart, with the commit's config.yaml, the cluster's values and
+# both images pinned to the tags CD pushed for it. Those tags never move, so
+# the cluster runs exactly this commit. The description shows in
+# `helm history`, so every revision says which commit it is.
+#
+# --rollback-on-failure waits until the new pods pass their readiness probes.
+# A tag that doesn't exist or an image that won't start ends there, and Helm
+# puts the previous revision back: the Deployments, the ConfigMap and every
+# other object in the chart, not only the pod templates.
+#
+# --force-conflicts: the repository wins over a change made by hand
+# (kubectl scale, kubectl edit), as it did with kubectl apply. Without it,
+# server-side apply refuses the deploy until the hand edit is undone.
+helm upgrade --install "$release" "$work/charts/api-gateway" \
+  --namespace "$namespace" \
+  --values "$work/deploy/hetzner.yaml" \
+  --set-file config="$work/gateway/config.yaml" \
+  --set-string gateway.image.tag="gateway-$sha" \
+  --set-string mockService.image.tag="mock-$sha" \
+  --rollback-on-failure --timeout 5m \
+  --force-conflicts \
+  --description "commit $sha"
 
-kubectl apply -k "$work/overlay"
-
-# Waits until the new pods pass their readiness probe. A tag that doesn't exist
-# or an image that won't start ends here, with the old pods still up. Rolling
-# back restores a Deployment's previous pod template, including the ConfigMap
-# it used; other objects the commit changed, such as network policies, stay.
-failed=0
-for deployment in redis mock-service gateway; do
-  if ! kubectl -n "$namespace" rollout status "deployment/$deployment" --timeout=180s; then
-    echo "$deployment did not become ready on $sha, rolling it back" >&2
-    kubectl -n "$namespace" rollout undo "deployment/$deployment"
-    failed=1
-  fi
-done
-
-if [[ $failed -ne 0 ]]; then
+# Ready is not the same as working: the gateway reports ready without Redis,
+# because it fails open. The test sends requests through it to Redis and to
+# the mock service (charts/api-gateway/templates/tests/smoke.yaml).
+if ! helm test "$release" --namespace "$namespace" --logs --timeout 2m; then
+  echo "the end-to-end test failed on $sha, going back to the previous revision" >&2
+  # On a first install there is no previous revision, and this fails too
+  helm rollback "$release" --namespace "$namespace" --wait --timeout 5m --force-conflicts
   exit 1
 fi
+
 echo "deployed $sha"

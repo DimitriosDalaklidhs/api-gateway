@@ -1,0 +1,86 @@
+# Only what differs between clusters or deploys is a value. Everything else
+# (probes, security settings, network policies) stays written out in the
+# templates, as it was in the plain manifests. values.schema.json rejects a key
+# this file doesn't have, so a misspelled value fails the install instead of
+# being ignored.
+
+# The gateway's config.yaml. It is not written here: pass the file that Compose
+# and local development read too, so there is one copy of it.
+#   --set-file config=gateway/config.yaml
+config: ""
+
+# The Secret holding JWT_SECRET_KEY and REDIS_PASSWORD. The chart never creates
+# it, so the keys exist only on the cluster (README, "First deploy").
+existingSecret: gateway-secret
+
+gateway:
+  replicas: 2
+  image:
+    repository: ghcr.io/dimitriosdalaklidhs/api-gateway
+    # The moving tag CD pushes for main. scripts/deploy.sh sets a commit's own
+    # tag, gateway-<sha>, which never moves.
+    tag: gateway
+    # A moving tag only stays current if it is pulled every time
+    pullPolicy: Always
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+mockService:
+  image:
+    repository: ghcr.io/dimitriosdalaklidhs/api-gateway
+    tag: mock               # scripts/deploy.sh sets mock-<sha>
+    pullPolicy: Always
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+redis:
+  # An exact version: "7-alpine" moves, so two nodes, or one node before and
+  # after a cleanup, could run different Redis releases. CI and
+  # scripts/smoke-test.sh run this same one.
+  image: redis:7.4.12-alpine
+  storage: 1Gi
+  # Under the memory limit below, with room for an AOF rewrite. Without a cap
+  # Redis grows until the kernel kills the container.
+  maxmemory: 192mb
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+# The public entrance: Traefik, which k3s runs, in front of the gateway, HTTPS
+# only, with a Let's Encrypt certificate from cert-manager. Off until there is
+# a domain for it (README, "Public entrance").
+ingress:
+  enabled: false
+  # The domain pointed at the server. Required once enabled.
+  host: ""
+  # The only paths the internet can reach. Everything else gets Traefik's 404
+  # and never touches the gateway: /admin and /metrics (no auth), /auth/token
+  # (signs a token for anyone), /public (nothing serves it in this cluster) and
+  # the mock's test helpers under /mock/mock, where anyone could switch on
+  # failure mode for everyone.
+  paths:
+    - /users          # these two need a token (auth_required in config.yaml)
+    - /orders
+    - /mock/users     # open: the same mock data without a token
+    - /mock/orders
+  # The ClusterIssuer in k8s/cluster-setup.yaml
+  clusterIssuer: letsencrypt
+  # Request bodies over this get 413 from Traefik. The gateway reads a whole
+  # body into memory before forwarding it: one 200 MB POST took it from 76 MB
+  # to 468 MB.
+  maxRequestBodyBytes: 10485760
+  # The pod network, k3s's default. Behind Traefik the gateway takes the
+  # client's address from X-Forwarded-For, but only on connections from here.
+  # Change it if the cluster uses another range.
+  podCIDR: 10.42.0.0/16
