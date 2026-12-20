@@ -104,7 +104,12 @@ spec:
         - -c
         - |
           set -eu
-          health=$(curl -fsS --max-time 5 http://gateway:8000/admin/health)
+          # The policies above take a moment to apply to a new pod: until k3s's
+          # policy controller has seen this one, the gateway may refuse it (the
+          # cluster test caught that with the public entrance on). So the first
+          # request is retried for up to 40 s; failing all that time fails.
+          health=$(curl -fsS --max-time 5 --retry 30 --retry-delay 1 \
+            --retry-max-time 40 --retry-all-errors http://gateway:8000/admin/health)
           echo "/admin/health: $health"
           case $health in
             *'"redis":"ok"'*) echo 'ok    the gateway reaches Redis' ;;
