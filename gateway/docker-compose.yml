@@ -2,7 +2,7 @@ services:
 
   # ── Redis ─────────────────────────────────────────────────────────────────
   redis:
-    # The same exact version as k8s/10-redis.yaml and CI
+    # The same exact version as the Helm chart (charts/api-gateway/values.yaml) and CI
     image: redis:7.4.12-alpine
     restart: unless-stopped
     ports:

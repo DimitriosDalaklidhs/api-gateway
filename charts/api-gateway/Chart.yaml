@@ -1,0 +1,23 @@
+# The gateway, Redis and the mock service as one Helm release:
+#
+#   helm upgrade --install gateway charts/api-gateway --namespace gateway \
+#     --set-file config=gateway/config.yaml
+#
+# On the server, scripts/deploy.sh runs that for one commit, with that
+# commit's images (README, "Deployment: Hetzner + k3s").
+apiVersion: v2
+name: api-gateway
+description: FastAPI API gateway with Redis-backed rate limiting, circuit breakers and caching, and a mock downstream
+type: application
+# The chart's own version. It is not published anywhere: deploy.sh installs
+# the chart from the commit it deploys, so this changes only the helm.sh/chart
+# label. Bump it when the templates change.
+version: 0.1.0
+# The gateway's version, from gateway/config.yaml. Which build runs is the
+# image tag, set per deploy.
+appVersion: "1.0.0"
+# The pods' preStop sleep (templates/gateway.yaml) needs Kubernetes 1.30
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/DimitriosDalaklidhs/api-gateway
+sources:
+  - https://github.com/DimitriosDalaklidhs/api-gateway

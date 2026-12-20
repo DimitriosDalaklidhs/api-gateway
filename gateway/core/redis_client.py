@@ -20,7 +20,8 @@ REDIS_ERRORS = (RedisError, OSError)
 
 # Redis sits next to the gateway and every command used here is O(1), so one
 # that takes a second is an outage, not a slow command. It also has to stay
-# well under the probe timeout in k8s/30-gateway.yaml: /admin/health pings Redis.
+# well under the probe timeout in charts/api-gateway/templates/gateway.yaml:
+# /admin/health pings Redis.
 _TIMEOUT_SECONDS = 1
 
 # How long Redis is left alone after a command could not reach it

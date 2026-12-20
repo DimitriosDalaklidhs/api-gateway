@@ -1,0 +1,92 @@
+{{- if .Values.ingress.enabled }}
+{{- $host := required "ingress.host is empty: set the domain that points at the server" .Values.ingress.host }}
+# ── The public entrance: internet → Traefik → gateway, HTTPS only ────────────
+# Turned on with ingress.enabled and a domain in ingress.host (README, "Public
+# entrance"). Once per cluster, before that: cert-manager and
+# k8s/cluster-setup.yaml.
+#
+# Only ingress.paths are routed; everything else gets Traefik's 404 and never
+# touches the gateway. With this on, the gateway also changes: it trusts
+# X-Forwarded-For from the pod network (templates/gateway.yaml) and only
+# Traefik and Prometheus may connect to it (templates/network-policy.yaml).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" . "component" "gateway") | nindent 4 }}
+  annotations:
+    # HTTPS only. Port 80 serves nothing but Let's Encrypt's challenge.
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    # Traefik takes TLS for a router from this annotation; spec.tls below only
+    # names the certificate. k3s's Traefik turns TLS on for its HTTPS port
+    # anyway, but this doesn't depend on that.
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    # <namespace>-<name> of the Middleware below
+    traefik.ingress.kubernetes.io/router.middlewares: {{ printf "%s-body-limit@kubernetescrd" .Release.Namespace }}
+    # cert-manager requests the certificate into gateway-tls and renews it.
+    # Until then, Traefik serves its own self-signed one.
+    cert-manager.io/cluster-issuer: {{ .Values.ingress.clusterIssuer }}
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - {{ $host | quote }}
+      secretName: gateway-tls
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          {{- range .Values.ingress.paths }}
+          - path: {{ . | quote }}
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8000
+          {{- end }}
+---
+# Request bodies over ingress.maxRequestBodyBytes get 413 from Traefik, before
+# the gateway, which reads a whole body into memory, ever sees them
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: body-limit
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" . "component" "gateway") | nindent 4 }}
+spec:
+  buffering:
+    maxRequestBodyBytes: {{ .Values.ingress.maxRequestBodyBytes | int64 }}
+---
+# To issue the certificate, cert-manager starts a short-lived pod in this
+# namespace that serves a token on port 8089, and Let's Encrypt fetches it
+# through Traefik on port 80. The namespace's default deny would block Traefik
+# from that pod, and the certificate would never be issued.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: acme-solver-allow-traefik
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8089
+{{- end }}

@@ -16,20 +16,26 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: default-deny-ingress
-  namespace: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
 spec:
   podSelector: {}
   policyTypes:
     - Ingress
 ---
-# The gateway is the front door: its HTTP port is open to the whole cluster.
-# That covers the Prometheus scrape from the monitoring namespace. The public
-# entrance (k8s/ingress/) narrows this to Traefik and Prometheus.
+# The gateway is the front door. Without the public entrance its HTTP port is
+# open to the whole cluster, which covers the Prometheus scrape from the
+# monitoring namespace. With it, only Traefik and Prometheus may connect: the
+# gateway then trusts X-Forwarded-For from the pod network
+# (templates/gateway.yaml), so no other pod may reach it to fake that header.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: gateway-allow-http
-  namespace: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -37,16 +43,38 @@ spec:
   policyTypes:
     - Ingress
   ingress:
+    {{- if .Values.ingress.enabled }}
+    - from:
+        # k3s runs Traefik in kube-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 8000
+    {{- else }}
     - ports:              # no "from": any source
         - protocol: TCP
           port: 8000
+    {{- end }}
 ---
 # Redis takes connections from gateway pods and nothing else
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: redis-allow-gateway
-  namespace: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -68,7 +96,9 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: mock-service-allow-gateway
-  namespace: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:
@@ -92,7 +122,9 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: default-deny-egress
-  namespace: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
 spec:
   podSelector: {}
   policyTypes:
@@ -105,7 +137,9 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: gateway-allow-egress
-  namespace: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:

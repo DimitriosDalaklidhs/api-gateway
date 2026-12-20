@@ -1,0 +1,127 @@
+# ── `helm test gateway -n gateway` ───────────────────────────────────────────
+# A pod that sends two requests through the gateway: /admin/health, which must
+# report Redis reachable, and /mock/users, which must come back from the mock
+# service. That is the path every request takes, through the network policies
+# and with the Secret's Redis password. scripts/deploy.sh runs it after every
+# deploy and rolls back if it fails.
+#
+# The namespace denies every pod a policy doesn't name, so the test brings two
+# policies of its own, which exist only while it runs: one lets the test pod
+# reach DNS and the gateway, the other lets the gateway accept it (with the
+# public entrance on, the gateway otherwise takes Traefik and Prometheus only).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-test-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-weight: "-5"     # before the pod
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway-test
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-allow-test
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" .) | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: gateway-test
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gateway-test
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "api-gateway.labels" (dict "context" . "component" "gateway-test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    # A failed test pod stays, so `kubectl -n {{ .Release.Namespace }} logs gateway-test`
+    # can still read it; the next run replaces it
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: smoke
+      # The gateway's own image: it has curl, and the node already holds it
+      image: {{ include "api-gateway.image" .Values.gateway.image | quote }}
+      imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          # The policies above take a moment to apply to a new pod: until k3s's
+          # policy controller has seen this one, the gateway may refuse it (the
+          # cluster test caught that with the public entrance on). So the first
+          # request is retried for up to 40 s; failing all that time fails.
+          health=$(curl -fsS --max-time 5 --retry 30 --retry-delay 1 \
+            --retry-max-time 40 --retry-all-errors http://gateway:8000/admin/health)
+          echo "/admin/health: $health"
+          case $health in
+            *'"redis":"ok"'*) echo 'ok    the gateway reaches Redis' ;;
+            *) echo 'FAIL  the gateway does not reach Redis' >&2; exit 1 ;;
+          esac
+          curl -fsS --max-time 20 -o /dev/null http://gateway:8000/mock/users
+          echo 'ok    /mock/users comes back from the mock service'
+      securityContext:
+        {{- include "api-gateway.containerSecurityContext" . | nindent 8 }}
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          memory: 64Mi

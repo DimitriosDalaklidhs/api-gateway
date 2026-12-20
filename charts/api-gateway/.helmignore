@@ -1,0 +1,7 @@
+# Left out of `helm package`. The chart is installed from this directory, so
+# this only keeps editor and OS files out.
+.DS_Store
+*.swp
+*.bak
+*.tmp
+*~

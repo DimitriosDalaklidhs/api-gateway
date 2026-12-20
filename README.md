@@ -5,9 +5,11 @@ requests by path, rate-limits per client IP, caches responses, checks JWTs and
 trips a circuit breaker when a downstream fails. All shared state lives in
 Redis, so any number of gateway replicas behave as one.
 
-It runs on a self-managed single-node **k3s** cluster on a Hetzner VPS. GitHub
-Actions tests every change, builds the images, starts them the way the cluster
-runs them and publishes them to GHCR. **Prometheus + Grafana** track traffic,
+It runs on a self-managed single-node **k3s** cluster on a Hetzner VPS,
+installed as a **Helm** chart. GitHub Actions tests every change, builds the
+images, starts them the way the cluster runs them and publishes them to GHCR,
+then installs the chart on a throwaway cluster and tests it there.
+**Prometheus + Grafana** track traffic,
 errors, latency and breaker state, with alert rules on top. Ingress and TLS
 come next (in progress).
 
@@ -58,25 +60,32 @@ flowchart LR
 .
 ├── .github/workflows/
 │   ├── main.yml               # CI: ruff + pytest, then both images built and run as the pods run them
-│   ├── infra.yml              # Infra checks: manifests, Prometheus and Alertmanager configs, a throwaway cluster, Terraform
+│   ├── infra.yml              # Infra checks: the chart and manifests, Prometheus and Alertmanager configs, a throwaway cluster, Terraform
 │   ├── scan.yml               # Image scan: Trivy, on changes and every week
 │   └── cd.yml                 # CD: build both images, scan them, push to GHCR, optional deploy
 ├── .github/dependabot.yml     # Weekly pull request moving the pinned actions forward
 │
-├── kustomization.yaml         # Kustomize build of k8s/: ConfigMap from gateway/config.yaml, image tags
-├── k8s/                       # Kubernetes manifests (apply with `kubectl apply -k .`)
-│   ├── 00-namespace.yaml
-│   ├── 10-redis.yaml          # PVC + Deployment + Service
-│   ├── 30-gateway.yaml        # Deployment (2 replicas, scrape annotations) + Service
-│   ├── 40-mock-service.yaml   # Deployment + Service
-│   ├── 50-network-policy.yaml # Who may connect to what
-│   ├── ingress/               # Optional public entrance: Traefik, HTTPS, body limit (a Kustomize component)
+├── charts/api-gateway/        # Helm chart: the gateway, Redis, the mock service and their network policies
+│   ├── Chart.yaml
+│   ├── values.yaml            # What differs between installs: images, replicas, resources, public entrance
+│   ├── values.schema.json     # Rejects unknown or mistyped values at install time
+│   └── templates/
+│       ├── gateway.yaml       # Deployment (2 replicas, scrape annotations, config checksum) + Service
+│       ├── redis.yaml         # PVC + Deployment + Service
+│       ├── mock-service.yaml  # Deployment + Service
+│       ├── configmap.yaml     # gateway/config.yaml, passed in with --set-file
+│       ├── network-policy.yaml # Who may connect to what
+│       ├── ingress.yaml       # Optional public entrance: Traefik, HTTPS, body limit
+│       └── tests/smoke.yaml   # `helm test`: a pod that goes through the gateway to Redis and the mock
+├── deploy/hetzner.yaml        # The Hetzner cluster's values (the public entrance goes on here)
+├── k8s/
+│   ├── cluster-setup.yaml     # Once per cluster, for the public entrance: certificate issuer, Traefik setting
 │   └── monitoring/            # Prometheus + alert rules, Alertmanager, Grafana, dashboard, network policy
 │
 ├── scripts/
 │   ├── smoke-test.sh          # Runs the images under the pod constraints, in CI or locally
-│   ├── cluster-test.sh        # Deploys to a throwaway k3s cluster and checks it, in CI or locally
-│   ├── deploy.sh              # Puts one commit's manifests and images on the cluster, with rollback
+│   ├── cluster-test.sh        # Installs the chart on a throwaway k3s cluster and checks it, in CI or locally
+│   ├── deploy.sh              # Puts one commit's chart, config and images on the cluster as a Helm revision, tests it, rolls back on failure
 │   └── configmap_file.py      # Prints one file out of a ConfigMap manifest
 │
 ├── terraform/                 # Earlier AWS target, kept as reference
@@ -123,26 +132,32 @@ uvicorn main:app --port 8000 --reload --no-proxy-headers
 
 ### Any Kubernetes cluster
 
-The manifests pull the public images from GHCR, so they work on minikube, k3s or
-any other cluster without building anything locally. They are a Kustomize
-build, which `kubectl` has built in: `kustomization.yaml` in the repository
-root generates the gateway's ConfigMap from `gateway/config.yaml` and sets the
-image tags. The one thing it does not contain is the Secret, which is created
-on the cluster first:
+The Helm chart in `charts/api-gateway` pulls the public images from GHCR, so it
+installs on minikube, k3s or any other cluster without building anything
+locally. It needs Helm 4. The one thing it does not contain is the Secret,
+which is created on the cluster first:
 
 ```bash
-kubectl apply -f k8s/00-namespace.yaml
+kubectl create namespace gateway
 kubectl create secret generic gateway-secret -n gateway \
   --from-literal=JWT_SECRET_KEY="$(openssl rand -hex 32)" \
   --from-literal=REDIS_PASSWORD="$(openssl rand -hex 24)"
 
-kubectl apply -k .            # from the repository root
-kubectl -n gateway get pods -w
+# From the repository root
+helm upgrade --install gateway charts/api-gateway --namespace gateway \
+  --set-file config=gateway/config.yaml --wait
+helm test gateway --namespace gateway --logs
 kubectl -n gateway port-forward svc/gateway 8000:8000
 ```
 
-`kubectl apply -f k8s/` no longer works on its own: the Deployments name their
-images by placeholders, and the ConfigMap exists only in the build.
+`--set-file` hands the chart `gateway/config.yaml` itself, so the cluster runs
+the same file as Compose and local development. What can differ between
+installs (image tags, replicas, resources, the public entrance) is a value in
+`values.yaml`, and `values.schema.json` makes Helm refuse a value it doesn't
+know, so a typo fails the install instead of being ignored. The release is
+always `gateway` in the namespace `gateway`: the object names are fixed,
+because `config.yaml` reaches Redis and the mock by their Service names and the
+monitoring stack finds the gateway by its namespace and `app` label.
 
 ## Deployment: Hetzner + k3s
 
@@ -151,13 +166,24 @@ images by placeholders, and the ConfigMap exists only in the build.
 | Server | Hetzner CX23: 2 vCPU, 4 GB RAM, Ubuntu 26.04 LTS |
 | Hardening | Non-root user, key-only SSH, root login disabled, UFW allowing 22/80/443 plus the k3s pod and service ranges |
 | Kubernetes | k3s, single node; bundles Traefik, CoreDNS and the local-path storage provisioner |
+| Deploys | Helm 4.3.3, the version CI uses; one release, `gateway`, with its revision history |
 | Images | Pulled straight from public GHCR; no registry credentials on the cluster |
 
 ### First deploy
 
-The three steps from "Any Kubernetes cluster": the namespace, the Secret, then
-`kubectl apply -k .`. The Secret exists only on the cluster. Applying the
-manifests again never touches it, so the keys stay what they were set to.
+Helm on the server, checked against the same checksum CI pins:
+
+```bash
+curl -fsSLO https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  helm-v4.3.3-linux-amd64.tar.gz" | sha256sum -c -
+tar -xzf helm-v4.3.3-linux-amd64.tar.gz linux-amd64/helm
+sudo install linux-amd64/helm /usr/local/bin/helm
+```
+
+Then the namespace and the Secret from "Any Kubernetes cluster", and
+`scripts/deploy.sh` with the commit to run (below). The Secret exists only on
+the cluster: the chart refers to it but never creates or changes it, so the
+keys stay what they were set to.
 
 ### Updating
 
@@ -169,24 +195,62 @@ To put a commit on the cluster, on the server:
 scripts/deploy.sh <sha>     # the first 7 characters of the commit
 ```
 
-It reads that commit's manifests from a clone of this repository on the server
+It reads that commit's files from a clone of this repository on the server
 (`~/api-gateway`, or the path in `REPO`), after fetching `main` into it, and
-refuses a commit that is not on `main`. It pins both images to the commit's tags
-and applies everything with `kubectl apply -k`: manifests, ConfigMap and images
-go out together. Then it waits for the new pods to pass their readiness probe
-and rolls back whichever Deployment does not get there. Going back to an earlier
-version is the same command with the earlier SHA.
+refuses a commit that is not on `main`. One `helm upgrade --install` then puts
+the commit's chart, its `config.yaml`, the cluster's values
+(`deploy/hetzner.yaml`) and both images, pinned to the commit's tags, on the
+cluster as a new revision of the release. Helm waits for the new pods to pass
+their readiness probes and puts the previous revision back if they don't. When
+they do, `helm test` sends requests through the gateway to Redis and the mock;
+if that fails, the script rolls back too. Each revision's description names its
+commit:
 
-Applying the build by hand (`kubectl apply -k .`) puts the Deployments back on
+```bash
+helm history gateway -n gateway
+helm rollback gateway <revision> -n gateway --wait   # or deploy.sh with the earlier SHA
+```
+
+A `helm upgrade` by hand without the image tags puts the Deployments back on
 the moving tags; `deploy.sh` puts them on a commit again.
+
+### Moving a cluster from the Kustomize build to Helm (once)
+
+Before the chart, the cluster ran the same objects from `kubectl apply -k`.
+Helm won't take over objects it didn't create, so these are deleted and the
+release is installed in their place. The namespace and the Secret stay. The
+gateway is down for about a minute, and Redis starts empty, which costs one
+rate-limit window and a cold cache. On the server, once CD has published the
+commit that brought the chart:
+
+```bash
+cd ~/api-gateway && git pull   # deploy.sh itself changed: run the new one
+kubectl -n gateway delete deployment gateway redis mock-service
+kubectl -n gateway delete service gateway redis mock-service
+kubectl -n gateway delete pvc redis-data
+kubectl -n gateway delete networkpolicy default-deny-ingress default-deny-egress \
+  gateway-allow-http gateway-allow-egress redis-allow-gateway mock-service-allow-gateway
+kubectl -n gateway get configmap -o name | grep '^configmap/gateway-config-' \
+  | xargs -r kubectl -n gateway delete
+scripts/deploy.sh <sha>
+```
+
+Helm could also adopt the running objects in place (`--take-ownership`). Helm
+4 applies changes server-side, though, and objects last written by
+`kubectl apply` would keep kubectl as a co-owner of their fields: a field later
+removed from the chart would stay on the cluster. With nothing public behind
+the gateway and Redis holding only throwaway state, a clean install is the
+simpler of the two. With automatic deploys on, the first CD run after the merge
+fails on the old objects before changing anything, and the steps above are
+still the way through.
 
 ### Automatic deploys (optional)
 
 The `deploy` job in `cd.yml` runs the same script over SSH after each publish.
 It stays off until it has been set up:
 
-1. Clone the repository on the server for the script to read the manifests
-   from, and install the script itself:
+1. Clone the repository on the server for the script to read the chart from,
+   and install the script itself:
    `git clone https://github.com/DimitriosDalaklidhs/api-gateway ~/api-gateway`
    `sudo install -m 755 ~/api-gateway/scripts/deploy.sh /usr/local/bin/deploy-gateway`
    The installed copy is what runs, so a change to `deploy.sh` in the repository
@@ -206,16 +270,16 @@ It stays off until it has been set up:
    half), `DEPLOY_TARGET` (`user@host`) and `DEPLOY_KNOWN_HOSTS` (the output of
    `ssh-keyscan -t ed25519 <host>`), and the variable `DEPLOY_ENABLED` = `true`.
 
-The script runs without a login shell, so `kubectl` has to work there. If it
-needs `KUBECONFIG`, or the clone lives somewhere other than `~/api-gateway`,
+The script runs without a login shell, so `helm` has to reach the cluster
+there. If it needs `KUBECONFIG`, or the clone lives somewhere other than `~/api-gateway`,
 set them in the same line:
 `command="KUBECONFIG=/home/<user>/.kube/config REPO=/srv/api-gateway /usr/local/bin/deploy-gateway"`.
 
 ### Public entrance (optional)
 
 Off by default: the gateway is reached with `kubectl port-forward`, and
-nothing of it listens publicly. `k8s/ingress/` puts k3s's Traefik in front of
-it:
+nothing of it listens publicly. The chart's `ingress` values put k3s's Traefik
+in front of it:
 
 - **An allowlist of paths.** Only `/users`, `/orders`, `/mock/users` and
   `/mock/orders` are routed. `/admin`, `/metrics`, `/auth/token` (which signs a
@@ -234,17 +298,17 @@ it:
 To turn it on:
 
 ```bash
-# Once per cluster: cert-manager, then the certificate issuer and the Traefik
-# setting that keeps client addresses
-kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
-kubectl -n cert-manager rollout status deploy/cert-manager-webhook
-kubectl apply -f k8s/ingress/cluster-setup.yaml
+# Once per cluster: cert-manager from its own Helm chart, with its CRDs, then
+# the certificate issuer and the Traefik setting that keeps client addresses
+helm install cert-manager oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.21.3 --namespace cert-manager --create-namespace \
+  --set crds.enabled=true --wait
+kubectl apply -f k8s/cluster-setup.yaml
 ```
 
-Then point a DNS record for a domain at the server, write the domain in place
-of `api.example.com` in `k8s/ingress/ingress.yaml`, uncomment the two
-`components` lines at the end of `kustomization.yaml`, and deploy as usual. The
-component is part of the build from then on, so every deploy keeps it. Each
+Then point a DNS record for a domain at the server, set `enabled: true` and the
+domain as `host` under `ingress` in `deploy/hetzner.yaml`, and deploy as usual.
+`deploy.sh` applies that file on every deploy, so the entrance stays on. Each
 request's log line has a `client_ip`; on your own requests it should be your
 address, not one starting with `10.42.`
 
@@ -274,12 +338,27 @@ address, not one starting with `10.42.`
   counters), so memory pressure cannot close an open breaker.
 - **Redis uses `strategy: Recreate`.** A ReadWriteOnce volume mounts on one node
   at a time, so a rolling update would wait forever for the old pod to release it.
-- **A config change rolls the pods by itself.** Kustomize builds the ConfigMap
-  from `gateway/config.yaml` and puts a hash of its contents in its name, and the
-  Deployment refers to that name. A new config is a new pod template, so the
-  pods roll; the `subPath` mount, which never sees ConfigMap updates, doesn't
-  have to. Old ConfigMaps stay behind, which lets `kubectl rollout undo` return
-  to the config the previous version ran with.
+- **A config change rolls the pods by itself.** The gateway's pod template
+  carries a hash of `config.yaml` as an annotation. A new config is a new pod
+  template, so the pods roll; the `subPath` mount, which never sees ConfigMap
+  updates, doesn't have to.
+- **A rollback is the whole release.** Every deploy is a Helm revision that
+  holds all of the chart's objects. `helm rollback`, and `--rollback-on-failure`
+  in `deploy.sh`, put back the ConfigMap, the network policies and the Ingress
+  as they were, not only the pod templates the way `kubectl rollout undo` does.
+  The cluster test rolls back from the public entrance and checks that the
+  gateway's network policy opened up again.
+- **Ready is not working.** The gateway reports ready without Redis, so a
+  deploy can pass every readiness probe and still have no rate limits.
+  `helm test` sends a request through the gateway to Redis and another to the
+  mock; `deploy.sh` rolls back when it fails. The test pod is denied the
+  network like every other pod, so it brings two network policies that exist
+  only while it runs.
+- **Helm applies changes server-side.** Helm 4 sends each object to the API
+  server with server-side apply, so Kubernetes tracks which fields Helm owns:
+  a field removed from the chart is removed from the cluster. `deploy.sh` passes
+  `--force-conflicts`, so a field changed by hand (`kubectl scale`, `kubectl
+  edit`) goes back to what the repository says, as it did with `kubectl apply`.
 - **Pods keep serving for 10 s after they are told to stop.** Traefik and
   kube-proxy hear that a pod is going away a moment after the pod does, and
   keep sending it requests until then. Without the wait, uvicorn closed its
@@ -398,8 +477,8 @@ every change.
 ## Configuration
 
 Everything lives in `gateway/config.yaml`; environment variables override it.
-Under Kubernetes the same file becomes the gateway's ConfigMap
-(`kustomization.yaml`), so there is one copy. `logging.file` is `null`, which
+Under Kubernetes the same file becomes the gateway's ConfigMap (the chart gets
+it with `--set-file config=gateway/config.yaml`), so there is one copy. `logging.file` is `null`, which
 logs to stdout only, in Compose and in the cluster alike.
 
 ```yaml
@@ -522,12 +601,13 @@ Redis, the mock and the gateway with Docker under the constraints the pods have
 `gateway/config.yaml`, which is what the ConfigMap holds) and sends a request
 through all three.
 
-The whole build gets one too. `scripts/cluster-test.sh` builds both images,
-starts a throwaway k3s cluster with k3d (k3s inside Docker), deploys the build
+The chart gets one too. `scripts/cluster-test.sh` builds both images,
+starts a throwaway k3s cluster with k3d (k3s inside Docker), installs the chart
 and the monitoring stack, and checks what only a real cluster can show:
 
-- The pods start under their constraints, and the gateway reaches Redis and
-  the mock.
+- The pods start under their constraints, the gateway reaches Redis and the
+  mock, and `helm test` passes, then passes again with the gateway closed to
+  the cluster behind the public entrance.
 - Network policies: from another namespace, Redis and the mock are blocked;
   from a gateway pod, the internet is blocked. A pod with no policy reaches the
   internet, so a block is the policy's doing.
@@ -539,10 +619,12 @@ and the monitoring stack, and checks what only a real cluster can show:
   succeeds while the pods are replaced.
 - Prometheus scrapes both gateway replicas through the narrowed policy, and
   reaches Alertmanager.
+- `helm rollback` to the first revision removes the public entrance again: the
+  Ingress is gone and other namespaces reach the gateway once more.
 
 It writes its own kubeconfig, so it can never act on another cluster, and it
-deletes the cluster at the end. It needs Docker, k3d, kubectl, curl, jq, yq and
-openssl.
+deletes the cluster at the end. It needs Docker, k3d, kubectl, Helm, curl, jq
+and openssl.
 
 ## CI/CD
 
@@ -552,9 +634,10 @@ One has a Redis 7 service container for the real-Redis tests, Python 3.12.14
 Dockerfiles with `hadolint`, builds both images and runs the smoke test above,
 so an image that does not build, or that only works as root, never reaches CD.
 
-**Infra checks** run on the same events but do not gate CD: `kubeconform` in
-strict mode over the rendered Kustomize build, both without and with the public
-entrance, and over the cluster setup file and the monitoring manifests, with
+**Infra checks** run on the same events but do not gate CD: `helm lint
+--strict`, then `kubeconform` in strict mode over the rendered chart, both
+without and with the public entrance, and over the cluster setup file and the
+monitoring manifests, with
 Traefik's, cert-manager's and k3s's own kinds checked against schemas from the
 CRDs catalog; `promtool` on the Prometheus config and alert rules and `amtool`
 on the Alertmanager config, each taken out of its ConfigMap first; the cluster
@@ -676,7 +759,8 @@ Infrastructure:
   the cluster can reach them, or Traefik and Prometheus only with the entrance
   on. Every pod allowed in is also trusted to set `X-Forwarded-For`.
 - **Deploys are one command, not zero**, until the optional deploy job is set
-  up. The command, or the job, applies a commit's manifests and images together.
+  up. The command, or the job, installs a commit's chart, config and images
+  together as one Helm revision.
 - **Alerts reach Discord only once its webhook Secret exists.** Until then they
   wait on Alertmanager's page for someone to look. Alertmanager itself is one
   replica on the same node it watches: if the node goes down, so does the

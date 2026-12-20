@@ -29,7 +29,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     env:
       # Written out because GHCR wants it lowercase and expressions can't
-      # lowercase. Also what kustomization.yaml and scripts/deploy.sh pull.
+      # lowercase. Also the repository in charts/api-gateway/values.yaml.
       IMAGE: ghcr.io/dimitriosdalaklidhs/api-gateway
       SHA: ${{ github.event.workflow_run.head_sha }}
 

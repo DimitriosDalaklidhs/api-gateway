@@ -4,10 +4,10 @@ Print one file out of a ConfigMap manifest.
 
     configmap_file.py <manifest.yaml> <ConfigMap name> <key>
 
-The gateway's config.yaml and Prometheus's prometheus.yml and alerts.yml are
-not files in this repository; they are entries inside ConfigMaps. CI uses this
-to get them out, so it can check Prometheus's config with promtool and start
-the gateway image with the configuration the cluster gives it.
+Prometheus's prometheus.yml and alerts.yml and Alertmanager's alertmanager.yml
+are not files in this repository; they are entries inside ConfigMaps in
+k8s/monitoring/. CI uses this to get them out, so it can check them with
+promtool and amtool.
 """
 
 import sys

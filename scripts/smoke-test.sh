@@ -2,7 +2,8 @@
 # Build the images, start them the way the cluster runs them, and check that
 # they work.
 #
-# Redis, the mock service and the gateway run with the constraints set in k8s/:
+# Redis, the mock service and the gateway run with the constraints the Helm
+# chart (charts/api-gateway) sets:
 # the pods' UIDs, a read-only root filesystem, no capabilities, no privilege
 # escalation, Redis with its password and memory cap, and the gateway with
 # gateway/config.yaml, the file its ConfigMap is built from. An image that
@@ -61,18 +62,19 @@ docker build -t mock:smoke -f gateway/Dockerfile.mock gateway/
 [[ "$(docker run --rm --entrypoint id gateway:smoke -u)" == 10001 ]] || fail "the gateway image does not default to UID 10001"
 [[ "$(docker run --rm --entrypoint id mock:smoke -u)" == 10001 ]] || fail "the mock image does not default to UID 10001"
 
-# What every container in k8s/ is held to
+# What every container in the chart is held to
 pod=(--read-only --cap-drop ALL --security-opt no-new-privileges)
 
 # The network aliases are the Service names the gateway's config points at
 docker network create "$network" >/dev/null
 
-# Same arguments as k8s/10-redis.yaml. /data is the one writable path, a volume.
+# Same arguments as the chart's Redis (templates/redis.yaml). /data is the one
+# writable path, a volume.
 docker run --detach --name smoke-redis --network "$network" --network-alias redis \
   "${pod[@]}" --user 999 --volume /data --env REDISCLI_AUTH="$password" \
   redis:7.4.12-alpine redis-server --appendonly yes --loglevel warning \
   --requirepass "$password" --maxmemory 192mb --maxmemory-policy volatile-lru >/dev/null
-wait_until "Redis answering the probe command from k8s/10-redis.yaml" \
+wait_until "Redis answering the probe command from the chart's templates/redis.yaml" \
   docker exec smoke-redis redis-cli -e ping
 
 docker run --detach --name smoke-mock --network "$network" --network-alias mock-service \
